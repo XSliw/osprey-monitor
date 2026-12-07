@@ -63,7 +63,7 @@ XBIONIC_BRAND_RE = re.compile(r"\bx[\s\-]?bionic\b", re.I)
 XBIONIC_EXCLUDE_WOMEN_KIDS_RE = re.compile(
     r"\b(?:damsk\w*|kobiet\w*|woman|women'?s?|lady|ladies|female|"
     r"dámsk\w*|žensk\w*|damen|femme|donne|donna|mujer|vrouw\w*|kvind\w*|női|moter\w*|"
-    r"dziewcz\w*|chłopięc\w*|dzieci\w*|kids?|junior|youth|boy'?s?|girl'?s?|kinder|børn|vaik\w*|dívč\w*|chlapeck\w*)\b|"
+    r"dziewcz\w*|chłopięc\w*|dzieci\w*|dzieck\w*|kids?|junior|youth|boy'?s?|girl'?s?|kinder|børn|vaik\w*|dívč\w*|chlapeck\w*)\b|"
     r"\b(?:6/7|8/9|10/11|12/13|14/15)\b|"
     r"\b\d{1,2}(?:\s*[/\-]\s*\d{1,2})?\s*(?:lat|let|yrs?|years?)\b|"
     r"\b(?:104|110|116|122|128|134|140|146|152|158|164)(?:\s*[/\-]\s*(?:110|116|122|128|134|140|146|152|158|164|170))?\s*(?:cm)?\b",
@@ -72,8 +72,9 @@ XBIONIC_EXCLUDE_WOMEN_KIDS_RE = re.compile(
 XBIONIC_EXCLUDE_NON_THERMAL_RE = re.compile(
     r"\b(?:x[\s\-]?socks?|skarpet\w*|socks?|ponožk\w*|strømp\w*|socken|chaussett\w*|zokni\w*|"
     r"czapk\w*|beanie|opask\w*|headband|kominiark\w*|balaclav\w*|komin\b|neck\s*warmer|mütze|čepic\w*|hue\b|"
-    r"rękawic\w*|gloves?|handschuh\w*|rukavic\w*|"
-    r"kolarsk\w*|rowerow\w*|cycling|bib\s*shorts?|bibs?\b|spodenki\s+rower\w*|bike\b|mtb\b|cyklist\w*|"
+    r"rękawic\w*|gloves?|handschuh\w*|rukavic\w*|návlek\w*|nogawk\w*|rękawk\w*|"
+    r"pás\s+na\s+běh\w*|pas\s+bieg\w*|running\s+belt|"
+    r"kolarsk\w*|rowerow\w*|cycling|bib\s*shorts?|bibs?\b|spodenki\s+(?:rower\w*|do\s+biegania)|running\s+shorts|bike\b|mtb\b|cyklist\w*|"
     r"kurtk\w*|jacket|bunda|bundy|kamizelk\w*|vesta?\b|vesty\b|bezrękawnik|płaszcz|buty\b|shoes?|sandal\w*|sneaker\w*|"
     r"biustonosz|stanik|bra\b|swim\w*|kąpiel\w*|strój\s+kąpiel\w*)\b",
     re.I,
@@ -163,9 +164,9 @@ def _xbionic_size(title, desc, size_raw=""):
                 return ("allow", f"EU {num}")
 
     text = f"{title} {desc}"
-    # Check attached or standalone S/M and XS/S first (e.g. "AccumulatorS/M", "S/M", "XS")
+    # Check attached or standalone S/M, M/S, XS/S first (e.g. "AccumulatorS/M", "size m/s", "XS")
     if re.search(
-        rf"s\s*[/\-]\s*m\b|xs\s*[/\-]\s*s\b|\b(?:xxs|xs)\b|"
+        rf"s\s*[/\-]\s*m\b|\bm\s*[/\-]\s*s\b|xs\s*[/\-]\s*s\b|\b(?:xxs|xs)\b|"
         rf"\b{SIZE_LABEL}\s*[:\-]?\s*(?:xxs|xs|s)(?!\s*[/\-]\s*(?:l|xl))\b",
         text,
         re.I,
@@ -351,6 +352,11 @@ def parse_vinted_html(page_html):
         item_url = item.get("url") or f"/items/{iid}"
         if item_url.startswith("/"):
             item_url = "https://www.vinted.pl" + item_url
+        box = item.get("itemBox") if isinstance(item.get("itemBox"), dict) else {}
+        box_first = str(box.get("firstLine") or "").strip()
+        box_second = str(box.get("secondLine") or "").strip()
+        box_label = str(box.get("accessibilityLabel") or "").strip()
+
         size_raw = (
             item.get("sizeTitle")
             or item.get("size_title")
@@ -359,14 +365,23 @@ def parse_vinted_html(page_html):
         )
         if isinstance(size_raw, dict):
             size_raw = size_raw.get("title") or size_raw.get("name") or ""
-        if DRY_RUN and not ids - {iid}:
-            print("[DRY_RUN] Vinted sample productItem keys:", sorted(item.keys()))
-            sample_meta = {k: item.get(k) for k in item.keys() if any(w in k.lower() for w in ("size", "brand", "desc", "title", "line", "sub", "stat", "cat", "sex", "gender"))}
-            print("[DRY_RUN] Vinted sample productItem meta:", json.dumps(sample_meta, ensure_ascii=False)[:500])
         size_raw = str(size_raw).strip()
+        if not size_raw and box_second:
+            # Vinted itemBox.secondLine is typically "<size> · <condition>" (e.g. "L · Bardzo dobry", "S / 36 · Nowy")
+            first_part = re.split(r"\s*[·•|]\s*", box_second, maxsplit=1)[0].strip()
+            if first_part and len(first_part) <= 24:
+                size_raw = first_part
+        if not size_raw and box_label:
+            sm = re.search(r"rozmiar\s*:\s*([^,]+)", box_label, re.I)
+            if sm:
+                size_raw = sm.group(1).strip()
+
         size_str = _normalize_vinted_size(size_raw)
         desc_parts = [
             size_str,
+            box_first,
+            box_second,
+            box_label,
             str(item.get("brandTitle") or ""),
             str(item.get("status") or ""),
             str(item.get("description") or ""),
