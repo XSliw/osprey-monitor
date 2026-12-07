@@ -62,16 +62,19 @@ BARE_NUM_RE = re.compile(r"(?<!\d)(\d{2,3})(?!\d)(?!" + NON_LITER_UNIT + r")", r
 XBIONIC_BRAND_RE = re.compile(r"\bx[\s\-]?bionic\b", re.I)
 XBIONIC_EXCLUDE_WOMEN_KIDS_RE = re.compile(
     r"\b(?:damsk\w*|kobiet\w*|woman|women'?s?|lady|ladies|female|"
-    r"dámsk\w*|žensk\w*|damen|femme|donne|donna|mujer|vrouw\w*|kvind\w*|női|"
-    r"dziewcz\w*|chłopięc\w*|dzieci\w*|kids?|junior|youth|boy'?s?|girl'?s?|kinder|børn)\b",
+    r"dámsk\w*|žensk\w*|damen|femme|donne|donna|mujer|vrouw\w*|kvind\w*|női|moter\w*|"
+    r"dziewcz\w*|chłopięc\w*|dzieci\w*|kids?|junior|youth|boy'?s?|girl'?s?|kinder|børn|vaik\w*|dívč\w*|chlapeck\w*)\b|"
+    r"\b(?:6/7|8/9|10/11|12/13|14/15)\b|"
+    r"\b\d{1,2}(?:\s*[/\-]\s*\d{1,2})?\s*(?:lat|let|yrs?|years?)\b|"
+    r"\b(?:104|110|116|122|128|134|140|146|152|158|164)(?:\s*[/\-]\s*(?:110|116|122|128|134|140|146|152|158|164|170))?\s*(?:cm)?\b",
     re.I,
 )
 XBIONIC_EXCLUDE_NON_THERMAL_RE = re.compile(
     r"\b(?:x[\s\-]?socks?|skarpet\w*|socks?|ponožk\w*|strømp\w*|socken|chaussett\w*|zokni\w*|"
     r"czapk\w*|beanie|opask\w*|headband|kominiark\w*|balaclav\w*|komin\b|neck\s*warmer|mütze|čepic\w*|hue\b|"
     r"rękawic\w*|gloves?|handschuh\w*|rukavic\w*|"
-    r"kolarsk\w*|rowerow\w*|cycling|bib\s*shorts?|bibs?\b|spodenki\s+rower\w*|bike\s+shorts?|cyklist\w*|"
-    r"kurtk\w*|jacket|kamizelk\w*|vest\b|bezrękawnik|płaszcz|buty\b|shoes?|sandal\w*|sneaker\w*|"
+    r"kolarsk\w*|rowerow\w*|cycling|bib\s*shorts?|bibs?\b|spodenki\s+rower\w*|bike\b|mtb\b|cyklist\w*|"
+    r"kurtk\w*|jacket|bunda|bundy|kamizelk\w*|vesta?\b|vesty\b|bezrękawnik|płaszcz|buty\b|shoes?|sandal\w*|sneaker\w*|"
     r"biustonosz|stanik|bra\b|swim\w*|kąpiel\w*|strój\s+kąpiel\w*)\b",
     re.I,
 )
@@ -160,17 +163,15 @@ def _xbionic_size(title, desc, size_raw=""):
                 return ("allow", f"EU {num}")
 
     text = f"{title} {desc}"
-    # Check explicit allowed multi-char sizes first (e.g. L/XL, M/L, XL, XXL, "rozmiar L")
-    m_allow = XBIONIC_SIZE_ALLOW_RE.search(text)
-    # Check explicit rejected sizes ("rozmiar S", "S/M", "XS", "XXS")
-    m_rej_explicit = re.search(
-        rf"\b(?:xxs|xs|xs\s*[/\-]\s*s|s\s*[/\-]\s*m)\b|"
-        rf"\b{SIZE_LABEL}\s*[:\-]?\s*(?:xxs|xs|s|s\s*[/\-]\s*m|xs\s*[/\-]\s*s)\b",
+    # Check attached or standalone S/M and XS/S first (e.g. "AccumulatorS/M", "S/M", "XS")
+    if re.search(
+        rf"s\s*[/\-]\s*m\b|xs\s*[/\-]\s*s\b|\b(?:xxs|xs)\b|"
+        rf"\b{SIZE_LABEL}\s*[:\-]?\s*(?:xxs|xs|s)(?!\s*[/\-]\s*(?:l|xl))\b",
         text,
         re.I,
-    )
-    if m_rej_explicit and not m_allow:
-        return ("reject", m_rej_explicit.group(0).strip().upper())
+    ):
+        return ("reject", "S/XS")
+    m_allow = XBIONIC_SIZE_ALLOW_RE.search(text)
     if m_allow:
         lbl = (m_allow.group(1) or m_allow.group(2) or "").upper()
         return ("allow", re.sub(r"\s+", "", lbl))
@@ -350,9 +351,18 @@ def parse_vinted_html(page_html):
         item_url = item.get("url") or f"/items/{iid}"
         if item_url.startswith("/"):
             item_url = "https://www.vinted.pl" + item_url
-        size_raw = item.get("sizeTitle") or item.get("size_title") or ""
+        size_raw = (
+            item.get("sizeTitle")
+            or item.get("size_title")
+            or item.get("size")
+            or ""
+        )
         if isinstance(size_raw, dict):
-            size_raw = size_raw.get("title") or ""
+            size_raw = size_raw.get("title") or size_raw.get("name") or ""
+        if DRY_RUN and not ids - {iid}:
+            print("[DRY_RUN] Vinted sample productItem keys:", sorted(item.keys()))
+            sample_meta = {k: item.get(k) for k in item.keys() if any(w in k.lower() for w in ("size", "brand", "desc", "title", "line", "sub", "stat", "cat", "sex", "gender"))}
+            print("[DRY_RUN] Vinted sample productItem meta:", json.dumps(sample_meta, ensure_ascii=False)[:500])
         size_raw = str(size_raw).strip()
         size_str = _normalize_vinted_size(size_raw)
         desc_parts = [
@@ -616,7 +626,10 @@ def main():
             seen = set(json.load(f))
     else:
         seen = set()
-    first_run = not seen
+    # Backwards-compatible per-watcher init marker: existing seen.json already initialized osprey
+    if seen and "_init:osprey" not in seen and any(x.startswith(("olx:", "vinted:")) for x in seen):
+        seen.add("_init:osprey")
+
     active_watchers = [w for w in WATCHERS if not ONLY_WATCHER or w["name"] == ONLY_WATCHER]
 
     total_checked = 0
@@ -624,8 +637,11 @@ def main():
     errors = []
     summary_parts = []
     all_matched = []
+    newly_inited = []
 
     for w in active_watchers:
+        init_key = f"_init:{w['name']}"
+        w_first_run = init_key not in seen
         w_items = []
         per_site = {}
         for site_name, fn in (("OLX", olx), ("Vinted", vinted_any)):
@@ -648,12 +664,15 @@ def main():
             if m:
                 w_matched.append((it, m))
                 all_matched.append((w["name"], it, m))
-            if m and not first_run and not SEND_EXISTING and not DRY_RUN:
+            if m and not w_first_run and not SEND_EXISTING and not DRY_RUN:
                 send_item(it, m)
                 total_sent += 1
                 time.sleep(1.2)
             seen.add(it["id"])
 
+        if w_first_run and w_items:
+            seen.add(init_key)
+            newly_inited.append((w, per_site, len(w_matched)))
         summary_parts.append(f"{w['name']}:{per_site} match={len(w_matched)}")
 
     if DRY_RUN:
@@ -675,13 +694,16 @@ def main():
                 send_item(it, m)
                 total_sent += 1
                 time.sleep(1.2)
-    elif first_run:
-        err_note = f"\n⚠️ Ошибки при проверке: {'; '.join(errors)}" if errors else ""
-        send(
-            f"✅ Монитор запущен ({', '.join(w['title'] for w in active_watchers)}).\n"
-            f"Проверено объявлений: {total_checked} ({'; '.join(summary_parts)}).\n"
-            f"Дальше буду присылать только новые объявления с фото.{err_note}"
-        )
+    elif newly_inited:
+        lines = ["✅ Запущен мониторинг:"]
+        for w, ps, mc in newly_inited:
+            lines.append(
+                f"• {w['title']} — сейчас OLX: {ps.get('OLX', 0)}, Vinted: {ps.get('Vinted', 0)} (подходят: {mc})"
+            )
+        lines.append("Дальше буду присылать только новые объявления с фото.")
+        if errors:
+            lines.append(f"⚠️ Ошибки: {'; '.join(errors)}")
+        send("\n".join(lines))
 
     with open(SEEN_FILE, "w") as f:
         json.dump(sorted(seen), f, indent=2)
