@@ -1,6 +1,7 @@
 """Osprey Aether 70+ L, размер L/XL: Vinted.pl + OLX.pl -> Telegram."""
 import html
 import http.cookiejar
+import io
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 QUERIES = ["osprey aether"]
 MIN_LITERS = 70
@@ -143,6 +145,7 @@ def parse_olx_html(page_html):
         url = o.get("url") or ""
         if url.startswith("/"):
             url = "https://www.olx.pl" + url
+        photo = _extract_olx_photo(o)
         out.append({
             "id": f"olx:{oid}",
             "site": "OLX",
@@ -151,8 +154,21 @@ def parse_olx_html(page_html):
             "price": price,
             "url": url,
             "where": city,
+            "photo": photo,
         })
     return out
+
+
+def _extract_olx_photo(o):
+    for key in ("photos", "photosSet"):
+        vals = o.get(key) or []
+        if not isinstance(vals, list):
+            continue
+        for p in vals:
+            u = p if isinstance(p, str) else (p.get("link") or p.get("url") if isinstance(p, dict) else "")
+            if u and u.startswith("http"):
+                return u.replace("{width}x{height}", "1000x700")
+    return ""
 
 
 def olx():
@@ -217,6 +233,11 @@ def parse_vinted_html(page_html):
             str(item.get("status") or ""),
             str(item.get("description") or ""),
         ]
+        photo = item.get("thumbnailUrl") or ""
+        if not photo and isinstance(item.get("thumbnailUrls"), list) and item["thumbnailUrls"]:
+            photo = str(item["thumbnailUrls"][0] or "")
+        if not photo and isinstance(item.get("photo"), dict):
+            photo = str(item["photo"].get("full_size_url") or item["photo"].get("url") or "")
         out.append({
             "id": f"vinted:{iid}",
             "site": "Vinted",
@@ -225,6 +246,7 @@ def parse_vinted_html(page_html):
             "price": price,
             "url": item_url,
             "where": "",
+            "photo": photo,
         })
     if not out:
         raise RuntimeError("Vinted SSR HTML parsed 0 productItem objects")
@@ -302,6 +324,7 @@ def parse_vinted_markdown(md):
         )
         title = slug.replace("-", " ") if slug else f"Vinted #{iid}"
         full_url = f"https://www.vinted.pl/items/{iid}" + (f"-{slug}" if slug else "")
+        img_m = re.search(r"https://images\d*\.vinted\.net/[^\s)\"']+", around)
         out.append({
             "id": f"vinted:{iid}",
             "site": "Vinted",
@@ -310,6 +333,7 @@ def parse_vinted_markdown(md):
             "price": price,
             "url": full_url,
             "where": "",
+            "photo": img_m.group(0) if img_m else "",
         })
     return out
 
@@ -324,25 +348,21 @@ def vinted_any():
         return vinted_firecrawl()
 
 
-def send(text, retries=3):
-    if DRY_RUN:
-        print("[DRY_RUN] Telegram message:\n" + text + "\n---")
-        return
+def _tg_post(method, data, content_type=None, retries=3):
     if not TOKEN or not CHAT_ID:
         raise RuntimeError("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set")
-    data = urllib.parse.urlencode(
-        {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": "true"}
-    ).encode()
+    headers = {"Content-Type": content_type} if content_type else {}
     last_err = None
     for attempt in range(1, retries + 1):
         try:
-            with urllib.request.urlopen(
-                f"https://api.telegram.org/bot{TOKEN}/sendMessage", data, timeout=30
-            ) as r:
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{TOKEN}/{method}", data=data, headers=headers
+            )
+            with urllib.request.urlopen(req, timeout=30) as r:
                 resp = json.load(r)
                 if not resp.get("ok"):
                     raise RuntimeError(f"Telegram API error: {resp}")
-                return
+                return resp
         except urllib.error.HTTPError as e:
             body = e.read(500).decode("utf-8", "replace")
             if e.code in (429, 500, 502, 503, 504) and attempt < retries:
@@ -360,6 +380,69 @@ def send(text, retries=3):
         raise last_err
 
 
+def send(text, retries=3):
+    if DRY_RUN:
+        print("[DRY_RUN] Telegram message:\n" + text + "\n---")
+        return
+    data = urllib.parse.urlencode(
+        {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": "false"}
+    ).encode()
+    _tg_post("sendMessage", data, retries=retries)
+
+
+def _download_jpeg(photo_url):
+    req = urllib.request.Request(photo_url, headers={"User-Agent": UA, "Accept": "image/*,*/*;q=0.8"})
+    with urllib.request.urlopen(req, timeout=25) as r:
+        raw = r.read()
+    # Convert WebP or non-JPEG images to JPEG so Telegram sendPhoto always accepts them
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(raw)) as im:
+            if im.format != "JPEG":
+                buf = io.BytesIO()
+                im.convert("RGB").save(buf, format="JPEG", quality=88)
+                return buf.getvalue(), "photo.jpg", "image/jpeg"
+    except Exception:
+        pass
+    return raw, "photo.jpg", "image/jpeg"
+
+
+def _build_multipart(fields, file_field, filename, file_bytes, mime):
+    boundary = f"----dsh{uuid.uuid4().hex}"
+    parts = []
+    for k, v in fields.items():
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{k}"\r\n\r\n'
+            f"{v}\r\n".encode("utf-8")
+        )
+    parts.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+        f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
+        + file_bytes
+        + b"\r\n"
+    )
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def send_photo(photo_url, caption, retries=3):
+    if DRY_RUN:
+        print(f"[DRY_RUN] Telegram photo ({photo_url}):\n{caption}\n---")
+        return
+    caption = caption[:1020]
+    try:
+        img_bytes, fname, mime = _download_jpeg(photo_url)
+        body, ctype = _build_multipart(
+            {"chat_id": CHAT_ID, "caption": caption}, "photo", fname, img_bytes, mime
+        )
+        _tg_post("sendPhoto", body, content_type=ctype, retries=retries)
+    except Exception as e:
+        print(f"sendPhoto failed ({e}), falling back to text", file=sys.stderr)
+        send(caption, retries=retries)
+
+
 def _format_card(it, m):
     price = f"{it['price']:.0f} zł" if it["price"] else "цена не указана"
     return (
@@ -368,6 +451,15 @@ def _format_card(it, m):
         f"{' · ' + it['where'] if it['where'] else ''}\n"
         f"{it['url']}"
     )
+
+
+def send_item(it, m):
+    caption = _format_card(it, m)
+    photo = (it.get("photo") or "").strip()
+    if photo:
+        send_photo(photo, caption)
+    else:
+        send(caption)
 
 
 def main():
@@ -399,29 +491,20 @@ def main():
         if m:
             matched_items.append((it, m))
         if m and not first_run and not SEND_EXISTING:
-            send(_format_card(it, m))
+            send_item(it, m)
             new += 1
             if not DRY_RUN:
-                time.sleep(1)
+                time.sleep(1.2)
         seen.add(it["id"])
 
     if SEND_EXISTING and not DRY_RUN:
         if not matched_items:
             send("📋 Подходящих объявлений Osprey Aether 70+ л сейчас не найдено.")
         else:
-            header = f"📋 Все подходящие объявления Osprey Aether 70+ л сейчас ({len(matched_items)} шт.):\n"
-            chunk = header
-            for idx, (it, m) in enumerate(matched_items, 1):
-                entry = f"\n{idx}. " + _format_card(it, m) + "\n"
-                if len(chunk) + len(entry) > 3800:
-                    send(chunk.strip())
-                    time.sleep(1)
-                    chunk = entry.lstrip()
-                else:
-                    chunk += entry
-            if chunk.strip():
-                send(chunk.strip())
-            new = len(matched_items)
+            for it, m in matched_items:
+                send_item(it, m)
+                new += 1
+                time.sleep(1.2)
 
     if DRY_RUN:
         print(f"[DRY_RUN] per_site={per_site}, total={len(items)}, matched={len(matched_items)}, errors={errors}")

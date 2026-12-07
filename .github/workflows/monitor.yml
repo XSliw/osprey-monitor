@@ -25,6 +25,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install Pillow for WebP-to-JPEG photo conversion
+        run: pip install -q pillow
       - name: Run monitor
         run: python monitor.py
         env:
