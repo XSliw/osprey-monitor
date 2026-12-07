@@ -52,17 +52,14 @@ BARE_NUM_RE = re.compile(r"(?<!\d)(\d{2,3})(?!\d)(?!" + NON_LITER_UNIT + r")", r
 def liters(text, allow_bare=True):
     if not text:
         return None
-    # 1. Explicit liter unit (e.g. "70L", "85 l", "70 litrów")
     explicit = [int(n) for n in EXPLICIT_LITERS_RE.findall(text) if 40 <= int(n) <= 120]
     if explicit:
         return max(explicit)
-    # 2. Directly attached to "aether" (e.g. "Aether 70", "Aether AG 70", "Aether 70AG", "Aether Plus 100")
     near = [int(n) for n in AETHER_VOL_RE.findall(text) if 40 <= int(n) <= 120]
     if near:
         return max(near)
     if not allow_bare:
         return None
-    # 3. Bare number in title (excluding cm/kg/zł/etc.)
     bare = [int(n) for n in BARE_NUM_RE.findall(text) if 40 <= int(n) <= 120]
     if not bare:
         return None
@@ -96,46 +93,77 @@ def matches(title, desc, price):
     return {"liters": vol, "size": sz or "не указан"}
 
 
-def get_json(opener, url, extra_headers=None):
+def _fetch_html(opener, url):
     headers = {
         "User-Agent": UA,
-        "Accept": "application/json, text/plain, */*",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8",
     }
-    if extra_headers:
-        headers.update(extra_headers)
     with opener.open(urllib.request.Request(url, headers=headers), timeout=30) as r:
-        return json.load(r)
+        return r.read().decode("utf-8", "replace")
+
+
+def _extract_olx_state(page_html):
+    m = re.search(r'window\.__PRERENDERED_STATE__\s*=\s*"((?:[^"\\]|\\.)*)"', page_html)
+    if not m:
+        raise RuntimeError("OLX __PRERENDERED_STATE__ not found in HTML")
+    return json.loads(json.loads('"' + m.group(1) + '"'))
+
+
+def parse_olx_html(page_html):
+    state = _extract_olx_state(page_html)
+    listing = state.get("listing") or {}
+    ads = (listing.get("listing") or {}).get("ads") or listing.get("ads") or []
+    out, ids = [], set()
+    for o in ads:
+        oid = o.get("id")
+        if not oid or oid in ids:
+            continue
+        ids.add(oid)
+        price = None
+        pr = o.get("price") or {}
+        reg = pr.get("regularPrice") or {}
+        if reg.get("value") is not None:
+            try:
+                price = float(reg["value"])
+            except (TypeError, ValueError):
+                price = None
+        param_bits = []
+        for p in o.get("params") or []:
+            val = p.get("normalizedValue") or p.get("value")
+            if isinstance(val, str) and val:
+                param_bits.append(f"{p.get('name', '')}: {val}".strip(": "))
+        raw_desc = o.get("description") or ""
+        desc = html.unescape(re.sub(r"<[^>]+>", " ", raw_desc))
+        if param_bits:
+            desc = f"{' | '.join(param_bits)} {desc}".strip()
+        loc = o.get("location") or {}
+        city = loc.get("cityName") or (loc.get("city") or {}).get("name") or ""
+        url = o.get("url") or ""
+        if url.startswith("/"):
+            url = "https://www.olx.pl" + url
+        out.append({
+            "id": f"olx:{oid}",
+            "site": "OLX",
+            "title": html.unescape(o.get("title") or ""),
+            "desc": desc,
+            "price": price,
+            "url": url,
+            "where": city,
+        })
+    return out
 
 
 def olx():
     op = urllib.request.build_opener()
-    out = []
+    out, seen_ids = [], set()
     for q in QUERIES:
-        url = "https://www.olx.pl/api/v1/offers/?" + urllib.parse.urlencode(
-            {"offset": 0, "limit": 50, "query": q, "sort_by": "created_at:desc"}
-        )
-        for o in get_json(op, url).get("data", []):
-            price = None
-            for p in o.get("params", []):
-                if p.get("key") == "price":
-                    val = (p.get("value") or {}).get("value")
-                    if val is not None:
-                        try:
-                            price = float(val)
-                        except (TypeError, ValueError):
-                            price = None
-            desc = html.unescape(re.sub(r"<[^>]+>", " ", o.get("description") or ""))
-            city = ((o.get("location") or {}).get("city") or {}).get("name", "")
-            out.append({
-                "id": f"olx:{o['id']}",
-                "site": "OLX",
-                "title": html.unescape(o.get("title") or ""),
-                "desc": desc,
-                "price": price,
-                "url": o.get("url") or "",
-                "where": city,
-            })
+        slug = re.sub(r"\s+", "-", q.strip())
+        url = f"https://www.olx.pl/oferty/q-{urllib.parse.quote(slug)}/?search%5Border%5D=created_at:desc"
+        for it in parse_olx_html(_fetch_html(op, url)):
+            if it["id"] not in seen_ids:
+                seen_ids.add(it["id"])
+                out.append(it)
     return out
 
 
@@ -146,44 +174,81 @@ def _normalize_vinted_size(size_title):
     return s
 
 
+def parse_vinted_html(page_html):
+    """Extract productItem JSON objects from Vinted Next.js RSC stream."""
+    chunks = []
+    for m in re.finditer(r'self\.__next_f\.push\(\[\s*\d+\s*,\s*("(?:[^"\\]|\\.)*")\s*\]\)', page_html):
+        try:
+            chunks.append(json.loads(m.group(1)))
+        except json.JSONDecodeError:
+            continue
+    rsc = "".join(chunks)
+    dec = json.JSONDecoder()
+    out, ids = [], set()
+    marker = '"productItem":{'
+    pos = 0
+    while True:
+        idx = rsc.find(marker, pos)
+        if idx == -1:
+            break
+        obj_start = idx + len('"productItem":')
+        try:
+            item, end_pos = dec.raw_decode(rsc, obj_start)
+        except json.JSONDecodeError:
+            pos = obj_start + 1
+            continue
+        pos = end_pos
+        iid = item.get("id")
+        if not iid or iid in ids:
+            continue
+        ids.add(iid)
+        pr = item.get("price") or item.get("totalItemPrice")
+        price = None
+        try:
+            if isinstance(pr, dict) and pr.get("amount") is not None:
+                price = float(pr["amount"])
+            elif pr is not None:
+                price = float(pr)
+        except (TypeError, ValueError):
+            price = None
+        item_url = item.get("url") or f"/items/{iid}"
+        if item_url.startswith("/"):
+            item_url = "https://www.vinted.pl" + item_url
+        size_raw = item.get("sizeTitle") or item.get("size_title") or ""
+        if isinstance(size_raw, dict):
+            size_raw = size_raw.get("title") or ""
+        size_str = _normalize_vinted_size(str(size_raw))
+        desc_parts = [
+            size_str,
+            str(item.get("status") or ""),
+            str(item.get("description") or ""),
+        ]
+        out.append({
+            "id": f"vinted:{iid}",
+            "site": "Vinted",
+            "title": str(item.get("title") or ""),
+            "desc": " ".join(p for p in desc_parts if p).strip(),
+            "price": price,
+            "url": item_url,
+            "where": "",
+        })
+    if not out:
+        raise RuntimeError("Vinted SSR HTML parsed 0 productItem objects")
+    return out
+
+
 def vinted():
     jar = http.cookiejar.CookieJar()
     op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    op.addheaders = [
-        ("User-Agent", UA),
-        ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
-        ("Accept-Language", "pl-PL,pl;q=0.9,en;q=0.8"),
-    ]
-    op.open("https://www.vinted.pl/", timeout=30).read()  # получаем сессионную куку
-    out = []
+    out, seen_ids = [], set()
     for q in QUERIES:
-        url = "https://www.vinted.pl/api/v2/catalog/items?" + urllib.parse.urlencode(
-            {"search_text": q, "per_page": 96, "order": "newest_first"}
+        url = "https://www.vinted.pl/catalog?" + urllib.parse.urlencode(
+            {"search_text": q, "order": "newest_first"}
         )
-        referer = "https://www.vinted.pl/catalog?" + urllib.parse.urlencode({"search_text": q})
-        for i in get_json(op, url, {"Referer": referer}).get("items", []):
-            pr = i.get("price")
-            price = None
-            try:
-                if isinstance(pr, dict) and pr.get("amount") is not None:
-                    price = float(pr["amount"])
-                elif pr is not None:
-                    price = float(pr)
-            except (TypeError, ValueError):
-                price = None
-            item_url = i.get("url") or f"/items/{i['id']}"
-            if item_url.startswith("/"):
-                item_url = "https://www.vinted.pl" + item_url
-            size_str = _normalize_vinted_size(i.get("size_title"))
-            out.append({
-                "id": f"vinted:{i['id']}",
-                "site": "Vinted",
-                "title": i.get("title") or "",
-                "desc": f"{size_str} {i.get('description') or ''}".strip(),
-                "price": price,
-                "url": item_url,
-                "where": "",
-            })
+        for it in parse_vinted_html(_fetch_html(op, url)):
+            if it["id"] not in seen_ids:
+                seen_ids.add(it["id"])
+                out.append(it)
     return out
 
 
@@ -306,13 +371,13 @@ def main():
             print(f"{name} failed: {e}", file=sys.stderr)
 
     new = 0
-    matched_count = 0
+    matched_items = []
     for it in items:
         if it["id"] in seen:
             continue
         m = matches(it["title"], it["desc"], it["price"])
         if m:
-            matched_count += 1
+            matched_items.append((it, m))
         if m and not first_run:
             price = f"{it['price']:.0f} zł" if it["price"] else "цена не указана"
             send(
@@ -327,12 +392,11 @@ def main():
         seen.add(it["id"])
 
     if DRY_RUN:
-        print(f"[DRY_RUN] per_site={per_site}, total={len(items)}, matched={matched_count}, errors={errors}")
-        for it in items:
-            m = matches(it["title"], it["desc"], it["price"])
-            if m:
-                pr = f"{it['price']:.0f} zł" if it["price"] else "no price"
-                print(f"  MATCH [{it['site']}] {it['title']} | {pr} | {m['liters']}L | {m['size']} | {it['url']}")
+        print(f"[DRY_RUN] per_site={per_site}, total={len(items)}, matched={len(matched_items)}, errors={errors}")
+        for it, m in matched_items:
+            pr = f"{it['price']:.0f} zł" if it["price"] else "no price"
+            where = f" | {it['where']}" if it["where"] else ""
+            print(f"  MATCH [{it['site']}] {it['title']} | {pr} | {m['liters']}L | {m['size']}{where} | {it['url']}")
         if errors and not items:
             sys.exit(1)
         return
@@ -342,81 +406,16 @@ def main():
         send(
             f"✅ Монитор Osprey Aether 70+ л (L/XL) запущен.\n"
             f"Сейчас в выдаче: OLX — {per_site.get('OLX', 0)}, Vinted — {per_site.get('Vinted', 0)} "
-            f"(подходят под фильтр: {matched_count}).\n"
+            f"(подходят под фильтр: {len(matched_items)}).\n"
             f"Дальше буду присылать только новые объявления.{err_note}"
         )
 
     with open(SEEN_FILE, "w") as f:
         json.dump(sorted(seen), f, indent=2)
-    print(f"checked {len(items)} ({per_site}), matched {matched_count}, sent {new}, errors {errors}")
+    print(f"checked {len(items)} ({per_site}), matched {len(matched_items)}, sent {new}, errors {errors}")
     if errors and not items:
         sys.exit(1)
 
 
-def diagnose():
-    """Print HTTP status and embedded data structure for OLX.pl and Vinted.pl HTML."""
-    jar = http.cookiejar.CookieJar()
-    op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    hdrs = {
-        "User-Agent": UA,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8",
-    }
-
-    # 1. Vinted catalog HTML
-    with op.open(urllib.request.Request("https://www.vinted.pl/catalog?search_text=osprey+aether&order=newest_first", headers=hdrs), timeout=25) as r:
-        vhtml = r.read().decode("utf-8", "replace")
-    print("[DIAG] Vinted HTML markers:", {
-        "__NEXT_DATA__": "__NEXT_DATA__" in vhtml,
-        "__next_f": "__next_f" in vhtml,
-        "application/ld+json": "application/ld+json" in vhtml,
-        "item_box": "item-box" in vhtml,
-    })
-    for m in re.finditer(r"11059958540", vhtml):
-        s = max(0, m.start() - 200)
-        e = min(len(vhtml), m.end() + 400)
-        print("[DIAG] Vinted sample around 11059958540:", repr(vhtml[s:e]))
-        break
-    # Also check JSON occurrence of 11059958540
-    for m in re.finditer(r'"id"\s*:\s*11059958540|\\?"id\\?"\s*:\s*11059958540', vhtml):
-        s = max(0, m.start() - 50)
-        e = min(len(vhtml), m.end() + 600)
-        print("[DIAG] Vinted JSON around id=11059958540:", repr(vhtml[s:e]))
-        break
-
-    # 2. OLX search HTML
-    with op.open(urllib.request.Request("https://www.olx.pl/oferty/q-osprey-aether/?search%5Border%5D=created_at:desc", headers=hdrs), timeout=25) as r:
-        ohtml = r.read().decode("utf-8", "replace")
-    print("[DIAG] OLX HTML markers:", {
-        "__PRERENDERED_STATE__": "__PRERENDERED_STATE__" in ohtml,
-        "__NEXT_DATA__": "__NEXT_DATA__" in ohtml,
-        "application/ld+json": "application/ld+json" in ohtml,
-        "l-card": 'data-cy="l-card"' in ohtml,
-    })
-    m_pre = re.search(r"window\.__PRERENDERED_STATE__\s*=\s*\"((?:[^\"\\]|\\.)*)\"", ohtml)
-    if m_pre:
-        try:
-            state = json.loads(json.loads('"' + m_pre.group(1) + '"'))
-            print("[DIAG] OLX __PRERENDERED_STATE__ top keys:", list(state.keys())[:20])
-            listing = state.get("listing", {})
-            print("[DIAG] OLX listing keys:", list(listing.keys())[:20])
-            ads = (listing.get("listing") or {}).get("ads") or listing.get("ads") or []
-            print("[DIAG] OLX ads count:", len(ads))
-            if ads:
-                a0 = ads[0]
-                print("[DIAG] OLX ad[0] keys:", list(a0.keys()))
-                print("[DIAG] OLX ad[0] sample:", json.dumps({k: a0.get(k) for k in ("id", "title", "url", "price", "location", "description", "params") if k in a0}, ensure_ascii=False)[:600])
-        except Exception as e:
-            print("[DIAG] OLX __PRERENDERED_STATE__ parse err:", repr(e))
-    else:
-        for m in re.finditer(r"osprey", ohtml, re.I):
-            if "oferta" in ohtml[max(0, m.start()-150):m.end()+150]:
-                print("[DIAG] OLX sample:", repr(ohtml[max(0, m.start()-150):m.end()+350]))
-                break
-
-
 if __name__ == "__main__":
-    if os.environ.get("DIAGNOSE") == "1":
-        diagnose()
-    else:
-        main()
+    main()

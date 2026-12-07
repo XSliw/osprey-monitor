@@ -8,10 +8,6 @@ on:
         description: "Тестовый прогон без отправки в Telegram и без изменения seen.json"
         type: boolean
         default: false
-      diagnose:
-        description: "Диагностика доступности OLX.pl и Vinted.pl"
-        type: boolean
-        default: false
 permissions:
   contents: write
 concurrency:
@@ -32,9 +28,8 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
-          DIAGNOSE: ${{ inputs.diagnose && '1' || '0' }}
       - name: Save seen listings
-        if: always() && inputs.dry_run != true && inputs.diagnose != true
+        if: always() && inputs.dry_run != true
         run: |
           git config user.name github-actions
           git config user.email github-actions@users.noreply.github.com
