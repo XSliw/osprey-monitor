@@ -354,41 +354,65 @@ def main():
 
 
 def diagnose():
-    """Print HTTP status/headers for standard OLX.pl and Vinted.pl URLs."""
+    """Print HTTP status and embedded data structure for OLX.pl and Vinted.pl HTML."""
     jar = http.cookiejar.CookieJar()
     op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
-    urls = [
-        ("Vinted home", "https://www.vinted.pl/", {"Accept": "text/html,application/xhtml+xml"}),
-        ("Vinted catalog HTML", "https://www.vinted.pl/catalog?search_text=osprey+aether&order=newest_first", {"Accept": "text/html,application/xhtml+xml"}),
-        ("Vinted api v2", "https://www.vinted.pl/api/v2/catalog/items?search_text=osprey+aether&per_page=10&order=newest_first", {"Accept": "application/json", "Referer": "https://www.vinted.pl/catalog?search_text=osprey+aether"}),
-        ("OLX home", "https://www.olx.pl/", {"Accept": "text/html,application/xhtml+xml"}),
-        ("OLX search HTML", "https://www.olx.pl/oferty/q-osprey-aether/", {"Accept": "text/html,application/xhtml+xml"}),
-        ("OLX api v1", "https://www.olx.pl/api/v1/offers/?offset=0&limit=10&query=osprey+aether", {"Accept": "application/json", "Referer": "https://www.olx.pl/oferty/q-osprey-aether/"}),
-    ]
-    for label, url, hdrs in urls:
-        h = {"User-Agent": UA, "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8", **hdrs}
-        req = urllib.request.Request(url, headers=h)
+    hdrs = {
+        "User-Agent": UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8",
+    }
+
+    # 1. Vinted catalog HTML
+    with op.open(urllib.request.Request("https://www.vinted.pl/catalog?search_text=osprey+aether&order=newest_first", headers=hdrs), timeout=25) as r:
+        vhtml = r.read().decode("utf-8", "replace")
+    print("[DIAG] Vinted HTML markers:", {
+        "__NEXT_DATA__": "__NEXT_DATA__" in vhtml,
+        "__next_f": "__next_f" in vhtml,
+        "application/ld+json": "application/ld+json" in vhtml,
+        "item_box": "item-box" in vhtml,
+    })
+    for m in re.finditer(r"11059958540", vhtml):
+        s = max(0, m.start() - 200)
+        e = min(len(vhtml), m.end() + 400)
+        print("[DIAG] Vinted sample around 11059958540:", repr(vhtml[s:e]))
+        break
+    # Also check JSON occurrence of 11059958540
+    for m in re.finditer(r'"id"\s*:\s*11059958540|\\?"id\\?"\s*:\s*11059958540', vhtml):
+        s = max(0, m.start() - 50)
+        e = min(len(vhtml), m.end() + 600)
+        print("[DIAG] Vinted JSON around id=11059958540:", repr(vhtml[s:e]))
+        break
+
+    # 2. OLX search HTML
+    with op.open(urllib.request.Request("https://www.olx.pl/oferty/q-osprey-aether/?search%5Border%5D=created_at:desc", headers=hdrs), timeout=25) as r:
+        ohtml = r.read().decode("utf-8", "replace")
+    print("[DIAG] OLX HTML markers:", {
+        "__PRERENDERED_STATE__": "__PRERENDERED_STATE__" in ohtml,
+        "__NEXT_DATA__": "__NEXT_DATA__" in ohtml,
+        "application/ld+json": "application/ld+json" in ohtml,
+        "l-card": 'data-cy="l-card"' in ohtml,
+    })
+    m_pre = re.search(r"window\.__PRERENDERED_STATE__\s*=\s*\"((?:[^\"\\]|\\.)*)\"", ohtml)
+    if m_pre:
         try:
-            with op.open(req, timeout=25) as r:
-                raw = r.read()
-                txt = raw.decode("utf-8", "replace")
-                items_cnt = len(re.findall(r"/items/\d+", txt))
-                olx_cnt = len(re.findall(r"/d/oferta/", txt))
-                print(f"[DIAG] {label}: HTTP {r.status} len={len(raw)} url={r.geturl()} cookies={[c.name for c in jar]} /items/={items_cnt} /d/oferta/={olx_cnt}")
-                if "json" in (r.headers.get("Content-Type") or "").lower():
-                    print(f"       json[:250]={txt[:250]!r}")
-                elif items_cnt > 0:
-                    m = re.search(r"/items/\d+[^\s\"'<>]{0,80}", txt)
-                    print(f"       sample_item={m.group(0)!r}")
-                elif olx_cnt > 0:
-                    m = re.search(r"/d/oferta/[^\s\"'<>]{0,80}", txt)
-                    print(f"       sample_olx={m.group(0)!r}")
-        except urllib.error.HTTPError as e:
-            body = e.read(300).decode("utf-8", "replace")
-            srv = e.headers.get("server") or e.headers.get("Server")
-            print(f"[DIAG] {label}: HTTP {e.code} server={srv} body[:200]={body[:200]!r}")
+            state = json.loads(json.loads('"' + m_pre.group(1) + '"'))
+            print("[DIAG] OLX __PRERENDERED_STATE__ top keys:", list(state.keys())[:20])
+            listing = state.get("listing", {})
+            print("[DIAG] OLX listing keys:", list(listing.keys())[:20])
+            ads = (listing.get("listing") or {}).get("ads") or listing.get("ads") or []
+            print("[DIAG] OLX ads count:", len(ads))
+            if ads:
+                a0 = ads[0]
+                print("[DIAG] OLX ad[0] keys:", list(a0.keys()))
+                print("[DIAG] OLX ad[0] sample:", json.dumps({k: a0.get(k) for k in ("id", "title", "url", "price", "location", "description", "params") if k in a0}, ensure_ascii=False)[:600])
         except Exception as e:
-            print(f"[DIAG] {label}: ERR {e!r}")
+            print("[DIAG] OLX __PRERENDERED_STATE__ parse err:", repr(e))
+    else:
+        for m in re.finditer(r"osprey", ohtml, re.I):
+            if "oferta" in ohtml[max(0, m.start()-150):m.end()+150]:
+                print("[DIAG] OLX sample:", repr(ohtml[max(0, m.start()-150):m.end()+350]))
+                break
 
 
 if __name__ == "__main__":
