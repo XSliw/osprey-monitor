@@ -1,0 +1,43 @@
+name: osprey-monitor
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Тестовый прогон без отправки в Telegram и без изменения seen.json"
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency:
+  group: osprey-monitor
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run monitor
+        run: python monitor.py
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+      - name: Save seen listings
+        if: always() && inputs.dry_run != true
+        run: |
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          for f in seen.json firecrawl_last.txt; do
+            [ -f "$f" ] && git add "$f"
+          done
+          if ! git diff --cached --quiet; then
+            git commit -m "update seen"
+            git pull --rebase origin main || true
+            git push
+          fi
