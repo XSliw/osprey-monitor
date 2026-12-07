@@ -12,6 +12,10 @@ on:
         description: "Отправить в Telegram все текущие подходящие объявления (даже если они уже в seen.json)"
         type: boolean
         default: false
+      only_watcher:
+        description: "Запустить только один монитор (пусто = все, osprey, xbionic)"
+        type: string
+        default: ""
 permissions:
   contents: write
 concurrency:
@@ -35,6 +39,7 @@ jobs:
           FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
           SEND_EXISTING: ${{ inputs.send_existing || 'false' }}
+          ONLY_WATCHER: ${{ inputs.only_watcher || '' }}
       - name: Save seen listings
         if: always() && inputs.dry_run != true
         run: |

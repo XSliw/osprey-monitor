@@ -1,4 +1,4 @@
-"""Osprey Aether 70+ L, размер L/XL: Vinted.pl + OLX.pl -> Telegram."""
+"""Osprey Aether 70+ L (L/XL) + X-Bionic термобельё: Vinted.pl + OLX.pl -> Telegram."""
 import html
 import http.cookiejar
 import io
@@ -12,10 +12,16 @@ import urllib.parse
 import urllib.request
 import uuid
 
-QUERIES = ["osprey aether"]
-MIN_LITERS = 70
-MAX_PRICE_PLN = None          # например 600; None = без ограничения
-ALLOW_UNKNOWN_SIZE = True     # слать объявления, где размер не указан (с пометкой)
+# --- Настройки фильтров ---
+OSPREY_QUERIES = ["osprey aether"]
+OSPREY_MIN_LITERS = 70
+OSPREY_MAX_PRICE_PLN = None       # например 600; None = без ограничения
+OSPREY_ALLOW_UNKNOWN_SIZE = True  # слать объявления, где размер не указан (с пометкой)
+
+XBIONIC_QUERIES = ["x-bionic", "x bionic"]
+XBIONIC_MAX_PRICE_PLN = 400       # выгодные до 400 zł; None = без ограничения
+XBIONIC_ALLOW_UNKNOWN_SIZE = True
+
 SEEN_FILE = "seen.json"
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -23,15 +29,16 @@ UA = (
 )
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
 SEND_EXISTING = os.environ.get("SEND_EXISTING", "").lower() in ("1", "true", "yes")
+ONLY_WATCHER = os.environ.get("ONLY_WATCHER", "").strip().lower()  # "", "osprey", "xbionic"
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 FIRECRAWL_KEY = os.environ.get("FIRECRAWL_API_KEY", "").strip()
-FIRECRAWL_EVERY_MIN = 120     # Firecrawl не чаще раза в 2 часа, чтобы хватило бесплатных кредитов
+FIRECRAWL_EVERY_MIN = 120         # Firecrawl не чаще раза в 2 часа
 FC_STATE = "firecrawl_last.txt"
 
 KNOWN_VOLUMES = {45, 55, 60, 65, 70, 75, 85, 100}
 
-SIZE_LABEL = r"(?:rozmiar|rozm\.?|size|velkost|veľkosť|velikost|gr\.?|größe|размер|р-р)"
+SIZE_LABEL = r"(?:rozmiar|rozm\.?|size|velkost|veľkosť|velikost|gr\.?|größe|размер|р-р|størrelse|méret)"
 SIZE_LXL = re.compile(
     rf"\bl\s*[/\-\\]\s*xl\b|\bl\s+xl\b|\blxl\b|"
     rf"\b{SIZE_LABEL}\s*[:\-]?\s*(?:l(?:\s*[/\-]\s*xl)?|xl)\b|"
@@ -50,6 +57,37 @@ AETHER_VOL_RE = re.compile(
     re.I,
 )
 BARE_NUM_RE = re.compile(r"(?<!\d)(\d{2,3})(?!\d)(?!" + NON_LITER_UNIT + r")", re.I)
+
+# --- X-Bionic regexes ---
+XBIONIC_BRAND_RE = re.compile(r"\bx[\s\-]?bionic\b", re.I)
+XBIONIC_EXCLUDE_WOMEN_KIDS_RE = re.compile(
+    r"\b(?:damsk\w*|kobiet\w*|woman|women'?s?|lady|ladies|female|"
+    r"dámsk\w*|žensk\w*|damen|femme|donne|donna|mujer|vrouw\w*|kvind\w*|női|"
+    r"dziewcz\w*|chłopięc\w*|dzieci\w*|kids?|junior|youth|boy'?s?|girl'?s?|kinder|børn)\b",
+    re.I,
+)
+XBIONIC_EXCLUDE_NON_THERMAL_RE = re.compile(
+    r"\b(?:x[\s\-]?socks?|skarpet\w*|socks?|ponožk\w*|strømp\w*|socken|chaussett\w*|zokni\w*|"
+    r"czapk\w*|beanie|opask\w*|headband|kominiark\w*|balaclav\w*|komin\b|neck\s*warmer|mütze|čepic\w*|hue\b|"
+    r"rękawic\w*|gloves?|handschuh\w*|rukavic\w*|"
+    r"kolarsk\w*|rowerow\w*|cycling|bib\s*shorts?|bibs?\b|spodenki\s+rower\w*|bike\s+shorts?|cyklist\w*|"
+    r"kurtk\w*|jacket|kamizelk\w*|vest\b|bezrękawnik|płaszcz|buty\b|shoes?|sandal\w*|sneaker\w*|"
+    r"biustonosz|stanik|bra\b|swim\w*|kąpiel\w*|strój\s+kąpiel\w*)\b",
+    re.I,
+)
+# Sizes for X-Bionic: reject S / XS / XXS / S-M / XS-S; allow M, M/L, L, L/XL, XL, XXL, 2XL, 3XL
+XBIONIC_SIZE_REJECT_RE = re.compile(
+    rf"\b(?:xxs|xs)\b|\b(?:xs\s*[/\-]\s*s|s\s*[/\-]\s*m)\b|"
+    rf"\b{SIZE_LABEL}\s*[:\-]?\s*(?:xxs|xs|s|s\s*[/\-]\s*m|xs\s*[/\-]\s*s)\b|"
+    rf"(?:^|[\s,(/|\-])s(?:$|[\s,)/|\-])",
+    re.I,
+)
+XBIONIC_SIZE_ALLOW_RE = re.compile(
+    rf"\b(?:(3xl|xxxl|2xl|xxl|l\s*[/\-]\s*xl|m\s*[/\-]\s*l|xl)|"
+    rf"{SIZE_LABEL}\s*[:\-]?\s*(3xl|xxxl|2xl|xxl|l\s*[/\-]\s*xl|m\s*[/\-]\s*l|xl|l|m))\b",
+    re.I,
+)
+XBIONIC_STANDALONE_ML_RE = re.compile(r"(?:^|[\s,(/|])(m|l)(?:$|[\s,)/|])", re.I)
 
 
 def liters(text, allow_bare=True):
@@ -70,7 +108,7 @@ def liters(text, allow_bare=True):
     return max(known) if known else max(bare)
 
 
-def size_of(text):
+def size_of_osprey(text):
     if not text:
         return None
     if SIZE_LXL.search(text):
@@ -80,20 +118,97 @@ def size_of(text):
     return None
 
 
-def matches(title, desc, price):
+def matches_osprey(title, desc, price):
     text = f"{title} {desc}"
     low = text.lower()
     if "aether" not in low or re.search(r"\bariel\b", low):
         return None
     vol = liters(title, allow_bare=True) or liters(desc, allow_bare=False)
-    if vol is None or vol < MIN_LITERS:
+    if vol is None or vol < OSPREY_MIN_LITERS:
         return None
-    sz = size_of(text)
-    if sz == "other" or (sz is None and not ALLOW_UNKNOWN_SIZE):
+    sz = size_of_osprey(text)
+    if sz == "other" or (sz is None and not OSPREY_ALLOW_UNKNOWN_SIZE):
         return None
-    if MAX_PRICE_PLN and price and price > MAX_PRICE_PLN:
+    if OSPREY_MAX_PRICE_PLN and price and price > OSPREY_MAX_PRICE_PLN:
         return None
-    return {"liters": vol, "size": sz or "не указан"}
+    return {
+        "icon": "🎒",
+        "tag": "Osprey",
+        "meta": f"{vol} л · размер {sz or 'не указан'}",
+        "liters": vol,
+        "size": sz or "не указан",
+    }
+
+
+def _xbionic_size(title, desc, size_raw=""):
+    """Return ('allow', label) | ('reject', 'S/XS') | ('unknown', 'не указан')."""
+    sraw = (size_raw or "").strip()
+    if sraw:
+        # Vinted / OLX explicit size field is authoritative when it's a standard clothing size
+        if re.fullmatch(r"(?:xxs|xs|s|xs\s*[/\-]\s*s|s\s*[/\-]\s*m)(?:\s*/\s*\d+)?", sraw, re.I):
+            return ("reject", sraw.upper())
+        m_std = re.match(r"^(3xl|xxxl|2xl|xxl|l\s*[/\-]\s*xl|m\s*[/\-]\s*l|xl|l|m)(?:\s*/\s*\d+)?$", sraw, re.I)
+        if m_std:
+            return ("allow", re.sub(r"\s+", "", m_std.group(1).upper()))
+        # EU numeric clothing sizes: <= 46 is S/XS for men
+        m_eu = re.fullmatch(r"(\d{2})", sraw)
+        if m_eu:
+            num = int(m_eu.group(1))
+            if 34 <= num <= 46:
+                return ("reject", sraw)
+            if 48 <= num <= 62:
+                return ("allow", f"EU {num}")
+
+    text = f"{title} {desc}"
+    # Check explicit allowed multi-char sizes first (e.g. L/XL, M/L, XL, XXL, "rozmiar L")
+    m_allow = XBIONIC_SIZE_ALLOW_RE.search(text)
+    # Check explicit rejected sizes ("rozmiar S", "S/M", "XS", "XXS")
+    m_rej_explicit = re.search(
+        rf"\b(?:xxs|xs|xs\s*[/\-]\s*s|s\s*[/\-]\s*m)\b|"
+        rf"\b{SIZE_LABEL}\s*[:\-]?\s*(?:xxs|xs|s|s\s*[/\-]\s*m|xs\s*[/\-]\s*s)\b",
+        text,
+        re.I,
+    )
+    if m_rej_explicit and not m_allow:
+        return ("reject", m_rej_explicit.group(0).strip().upper())
+    if m_allow:
+        lbl = (m_allow.group(1) or m_allow.group(2) or "").upper()
+        return ("allow", re.sub(r"\s+", "", lbl))
+    # Standalone single-letter S in title (e.g. "X-Bionic Energy Accumulator S")
+    if re.search(r"(?:^|[\s,(/|\-])s(?:$|[\s,)/|\-])", title, re.I):
+        return ("reject", "S")
+    m_ml = XBIONIC_STANDALONE_ML_RE.search(title)
+    if m_ml:
+        return ("allow", m_ml.group(1).upper())
+    return ("unknown", "не указан")
+
+
+def matches_xbionic(title, desc, price, size_raw=""):
+    text = f"{title} {desc}"
+    if not XBIONIC_BRAND_RE.search(text):
+        return None
+    if XBIONIC_EXCLUDE_WOMEN_KIDS_RE.search(text):
+        return None
+    if XBIONIC_EXCLUDE_NON_THERMAL_RE.search(text):
+        return None
+    if XBIONIC_MAX_PRICE_PLN is not None and price is not None and price > XBIONIC_MAX_PRICE_PLN:
+        return None
+    kind, sz_label = _xbionic_size(title, desc, size_raw)
+    if kind == "reject":
+        return None
+    if kind == "unknown" and not XBIONIC_ALLOW_UNKNOWN_SIZE:
+        return None
+    return {
+        "icon": "👕",
+        "tag": "X-Bionic",
+        "meta": f"размер {sz_label}",
+        "size": sz_label,
+    }
+
+
+def matches(title, desc, price):
+    """Backwards-compatible alias for Osprey matcher."""
+    return matches_osprey(title, desc, price)
 
 
 def _fetch_html(opener, url):
@@ -111,6 +226,18 @@ def _extract_olx_state(page_html):
     if not m:
         raise RuntimeError("OLX __PRERENDERED_STATE__ not found in HTML")
     return json.loads(json.loads('"' + m.group(1) + '"'))
+
+
+def _extract_olx_photo(o):
+    for key in ("photos", "photosSet"):
+        vals = o.get(key) or []
+        if not isinstance(vals, list):
+            continue
+        for p in vals:
+            u = p if isinstance(p, str) else (p.get("link") or p.get("url") if isinstance(p, dict) else "")
+            if u and u.startswith("http"):
+                return u.replace("{width}x{height}", "1000x700")
+    return ""
 
 
 def parse_olx_html(page_html):
@@ -132,10 +259,14 @@ def parse_olx_html(page_html):
             except (TypeError, ValueError):
                 price = None
         param_bits = []
+        size_raw = ""
         for p in o.get("params") or []:
             val = p.get("normalizedValue") or p.get("value")
             if isinstance(val, str) and val:
-                param_bits.append(f"{p.get('name', '')}: {val}".strip(": "))
+                pname = p.get("name", "")
+                param_bits.append(f"{pname}: {val}".strip(": "))
+                if (p.get("key") or "").lower() == "size" or "rozmiar" in pname.lower():
+                    size_raw = val
         raw_desc = o.get("description") or ""
         desc = html.unescape(re.sub(r"<[^>]+>", " ", raw_desc))
         if param_bits:
@@ -145,37 +276,28 @@ def parse_olx_html(page_html):
         url = o.get("url") or ""
         if url.startswith("/"):
             url = "https://www.olx.pl" + url
-        photo = _extract_olx_photo(o)
         out.append({
             "id": f"olx:{oid}",
             "site": "OLX",
             "title": html.unescape(o.get("title") or ""),
             "desc": desc,
+            "size_raw": size_raw,
             "price": price,
             "url": url,
             "where": city,
-            "photo": photo,
+            "photo": _extract_olx_photo(o),
         })
     return out
 
 
-def _extract_olx_photo(o):
-    for key in ("photos", "photosSet"):
-        vals = o.get(key) or []
-        if not isinstance(vals, list):
-            continue
-        for p in vals:
-            u = p if isinstance(p, str) else (p.get("link") or p.get("url") if isinstance(p, dict) else "")
-            if u and u.startswith("http"):
-                return u.replace("{width}x{height}", "1000x700")
-    return ""
-
-
-def olx():
+def olx(queries):
     op = urllib.request.build_opener()
-    out, seen_ids = [], set()
-    for q in QUERIES:
-        slug = re.sub(r"\s+", "-", q.strip())
+    out, seen_ids, seen_slugs = [], set(), set()
+    for q in queries:
+        slug = re.sub(r"\s+", "-", q.strip().lower())
+        if slug in seen_slugs:
+            continue
+        seen_slugs.add(slug)
         url = f"https://www.olx.pl/oferty/q-{urllib.parse.quote(slug)}/?search%5Border%5D=created_at:desc"
         for it in parse_olx_html(_fetch_html(op, url)):
             if it["id"] not in seen_ids:
@@ -186,7 +308,11 @@ def olx():
 
 def _normalize_vinted_size(size_title):
     s = (size_title or "").strip()
-    if re.fullmatch(r"(?:xs|s|m|l|xl|s\s*[/\-]\s*m|l\s*[/\-]\s*xl|xs\s*[/\-]\s*s)", s, re.I):
+    if re.fullmatch(
+        r"(?:xxs|xs|s|m|l|xl|xxl|2xl|3xl|xxxl|xs\s*[/\-]\s*s|s\s*[/\-]\s*m|m\s*[/\-]\s*l|l\s*[/\-]\s*xl)",
+        s,
+        re.I,
+    ):
         return f"size: {s}"
     return s
 
@@ -227,9 +353,11 @@ def parse_vinted_html(page_html):
         size_raw = item.get("sizeTitle") or item.get("size_title") or ""
         if isinstance(size_raw, dict):
             size_raw = size_raw.get("title") or ""
-        size_str = _normalize_vinted_size(str(size_raw))
+        size_raw = str(size_raw).strip()
+        size_str = _normalize_vinted_size(size_raw)
         desc_parts = [
             size_str,
+            str(item.get("brandTitle") or ""),
             str(item.get("status") or ""),
             str(item.get("description") or ""),
         ]
@@ -243,6 +371,7 @@ def parse_vinted_html(page_html):
             "site": "Vinted",
             "title": str(item.get("title") or ""),
             "desc": " ".join(p for p in desc_parts if p).strip(),
+            "size_raw": size_raw,
             "price": price,
             "url": item_url,
             "where": "",
@@ -253,11 +382,11 @@ def parse_vinted_html(page_html):
     return out
 
 
-def vinted():
+def vinted(queries):
     jar = http.cookiejar.CookieJar()
     op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
     out, seen_ids = [], set()
-    for q in QUERIES:
+    for q in queries:
         url = "https://www.vinted.pl/catalog?" + urllib.parse.urlencode(
             {"search_text": q, "order": "newest_first"}
         )
@@ -268,7 +397,7 @@ def vinted():
     return out
 
 
-def vinted_firecrawl():
+def vinted_firecrawl(queries):
     """Запасной путь: Vinted заблокировал GitHub, читаем страницу поиска через Firecrawl."""
     if not DRY_RUN and os.path.exists(FC_STATE):
         with open(FC_STATE) as f:
@@ -276,8 +405,8 @@ def vinted_firecrawl():
         if time.time() - last < FIRECRAWL_EVERY_MIN * 60:
             print("Firecrawl: рано, пропускаю")
             return []
-    out = []
-    for q in QUERIES:
+    out, seen_ids = [], set()
+    for q in queries:
         page = "https://www.vinted.pl/catalog?" + urllib.parse.urlencode(
             {"search_text": q, "order": "newest_first"}
         )
@@ -292,7 +421,10 @@ def vinted_firecrawl():
         except urllib.error.HTTPError as e:
             body = e.read(300).decode("utf-8", "replace")
             raise RuntimeError(f"Firecrawl HTTP {e.code}: {body}") from e
-        out += parse_vinted_markdown(md)
+        for it in parse_vinted_markdown(md):
+            if it["id"] not in seen_ids:
+                seen_ids.add(it["id"])
+                out.append(it)
     if not DRY_RUN:
         with open(FC_STATE, "w") as f:
             f.write(str(time.time()))
@@ -330,6 +462,7 @@ def parse_vinted_markdown(md):
             "site": "Vinted",
             "title": title,
             "desc": around[:350],
+            "size_raw": "",
             "price": price,
             "url": full_url,
             "where": "",
@@ -338,14 +471,14 @@ def parse_vinted_markdown(md):
     return out
 
 
-def vinted_any():
+def vinted_any(queries):
     try:
-        return vinted()
+        return vinted(queries)
     except Exception as e:
         if not FIRECRAWL_KEY:
             raise
         print(f"Vinted напрямую не отвечает ({e}), пробую Firecrawl", file=sys.stderr)
-        return vinted_firecrawl()
+        return vinted_firecrawl(queries)
 
 
 def _tg_post(method, data, content_type=None, retries=3):
@@ -394,7 +527,6 @@ def _download_jpeg(photo_url):
     req = urllib.request.Request(photo_url, headers={"User-Agent": UA, "Accept": "image/*,*/*;q=0.8"})
     with urllib.request.urlopen(req, timeout=25) as r:
         raw = r.read()
-    # Convert WebP or non-JPEG images to JPEG so Telegram sendPhoto always accepts them
     try:
         from PIL import Image
         with Image.open(io.BytesIO(raw)) as im:
@@ -446,8 +578,8 @@ def send_photo(photo_url, caption, retries=3):
 def _format_card(it, m):
     price = f"{it['price']:.0f} zł" if it["price"] else "цена не указана"
     return (
-        f"🎒 {it['site']}: {it['title']}\n"
-        f"{price} · {m['liters']} л · размер {m['size']}"
+        f"{m['icon']} [{m['tag']}] {it['site']}: {it['title']}\n"
+        f"{price} · {m['meta']}"
         f"{' · ' + it['where'] if it['where'] else ''}\n"
         f"{it['url']}"
     )
@@ -462,6 +594,22 @@ def send_item(it, m):
         send(caption)
 
 
+WATCHERS = [
+    {
+        "name": "osprey",
+        "title": "Osprey Aether 70+ л (L/XL)",
+        "queries": OSPREY_QUERIES,
+        "matcher": lambda it: matches_osprey(it["title"], it["desc"], it["price"]),
+    },
+    {
+        "name": "xbionic",
+        "title": "X-Bionic термобельё (не S, муж./унисекс, до 400 zł)",
+        "queries": XBIONIC_QUERIES,
+        "matcher": lambda it: matches_xbionic(it["title"], it["desc"], it["price"], it.get("size_raw", "")),
+    },
+]
+
+
 def main():
     if os.path.exists(SEEN_FILE):
         with open(SEEN_FILE) as f:
@@ -469,66 +617,76 @@ def main():
     else:
         seen = set()
     first_run = not seen
-    items, errors = [], []
-    per_site = {}
-    for name, fn in (("OLX", olx), ("Vinted", vinted_any)):
-        try:
-            fetched = fn()
-            per_site[name] = len(fetched)
-            items += fetched
-        except Exception as e:
-            per_site[name] = 0
-            errors.append(f"{name}: {e}")
-            print(f"{name} failed: {e}", file=sys.stderr)
+    active_watchers = [w for w in WATCHERS if not ONLY_WATCHER or w["name"] == ONLY_WATCHER]
 
-    new = 0
-    matched_items = []
-    for it in items:
-        is_new = it["id"] not in seen
-        if not is_new and not SEND_EXISTING:
-            continue
-        m = matches(it["title"], it["desc"], it["price"])
-        if m:
-            matched_items.append((it, m))
-        if m and not first_run and not SEND_EXISTING:
-            send_item(it, m)
-            new += 1
-            if not DRY_RUN:
-                time.sleep(1.2)
-        seen.add(it["id"])
+    total_checked = 0
+    total_sent = 0
+    errors = []
+    summary_parts = []
+    all_matched = []
 
-    if SEND_EXISTING and not DRY_RUN:
-        if not matched_items:
-            send("📋 Подходящих объявлений Osprey Aether 70+ л сейчас не найдено.")
-        else:
-            for it, m in matched_items:
+    for w in active_watchers:
+        w_items = []
+        per_site = {}
+        for site_name, fn in (("OLX", olx), ("Vinted", vinted_any)):
+            try:
+                fetched = fn(w["queries"])
+                per_site[site_name] = len(fetched)
+                w_items += fetched
+            except Exception as e:
+                per_site[site_name] = 0
+                errors.append(f"{w['name']}/{site_name}: {e}")
+                print(f"{w['name']}/{site_name} failed: {e}", file=sys.stderr)
+
+        total_checked += len(w_items)
+        w_matched = []
+        for it in w_items:
+            is_new = it["id"] not in seen
+            if not is_new and not SEND_EXISTING:
+                continue
+            m = w["matcher"](it)
+            if m:
+                w_matched.append((it, m))
+                all_matched.append((w["name"], it, m))
+            if m and not first_run and not SEND_EXISTING and not DRY_RUN:
                 send_item(it, m)
-                new += 1
+                total_sent += 1
                 time.sleep(1.2)
+            seen.add(it["id"])
+
+        summary_parts.append(f"{w['name']}:{per_site} match={len(w_matched)}")
 
     if DRY_RUN:
-        print(f"[DRY_RUN] per_site={per_site}, total={len(items)}, matched={len(matched_items)}, errors={errors}")
-        for it, m in matched_items:
+        print(f"[DRY_RUN] {' | '.join(summary_parts)} | errors={errors}")
+        for wname, it, m in all_matched:
             pr = f"{it['price']:.0f} zł" if it["price"] else "no price"
             where = f" | {it['where']}" if it["where"] else ""
-            print(f"  MATCH [{it['site']}] {it['title']} | {pr} | {m['liters']}L | {m['size']}{where} | {it['url']}")
-        if errors and not items:
+            ph = "photo=yes" if it.get("photo") else "photo=no"
+            print(f"  MATCH [{wname}/{it['site']}] {it['title']} | {pr} | {m['meta']}{where} | {ph} | {it['url']}")
+        if errors and total_checked == 0:
             sys.exit(1)
         return
 
-    if first_run:
+    if SEND_EXISTING:
+        if not all_matched:
+            send("📋 Подходящих объявлений сейчас не найдено.")
+        else:
+            for _, it, m in all_matched:
+                send_item(it, m)
+                total_sent += 1
+                time.sleep(1.2)
+    elif first_run:
         err_note = f"\n⚠️ Ошибки при проверке: {'; '.join(errors)}" if errors else ""
         send(
-            f"✅ Монитор Osprey Aether 70+ л (L/XL) запущен.\n"
-            f"Сейчас в выдаче: OLX — {per_site.get('OLX', 0)}, Vinted — {per_site.get('Vinted', 0)} "
-            f"(подходят под фильтр: {len(matched_items)}).\n"
-            f"Дальше буду присылать только новые объявления.{err_note}"
+            f"✅ Монитор запущен ({', '.join(w['title'] for w in active_watchers)}).\n"
+            f"Проверено объявлений: {total_checked} ({'; '.join(summary_parts)}).\n"
+            f"Дальше буду присылать только новые объявления с фото.{err_note}"
         )
 
     with open(SEEN_FILE, "w") as f:
         json.dump(sorted(seen), f, indent=2)
-    print(f"checked {len(items)} ({per_site}), matched {len(matched_items)}, sent {new}, errors {errors}")
-    if errors and not items:
+    print(f"checked {total_checked} ({'; '.join(summary_parts)}), sent {total_sent}, errors {errors}")
+    if errors and total_checked == 0:
         sys.exit(1)
 
 
