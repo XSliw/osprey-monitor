@@ -20,6 +20,7 @@ UA = (
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
+SEND_EXISTING = os.environ.get("SEND_EXISTING", "").lower() in ("1", "true", "yes")
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 FIRECRAWL_KEY = os.environ.get("FIRECRAWL_API_KEY", "").strip()
@@ -366,12 +367,13 @@ def main():
     new = 0
     matched_items = []
     for it in items:
-        if it["id"] in seen:
+        is_new = it["id"] not in seen
+        if not is_new and not SEND_EXISTING:
             continue
         m = matches(it["title"], it["desc"], it["price"])
         if m:
             matched_items.append((it, m))
-        if m and not first_run:
+        if m and (SEND_EXISTING or not first_run):
             price = f"{it['price']:.0f} zł" if it["price"] else "цена не указана"
             send(
                 f"🎒 {it['site']}: {it['title']}\n"
