@@ -59,7 +59,7 @@ AETHER_VOL_RE = re.compile(
 BARE_NUM_RE = re.compile(r"(?<!\d)(\d{2,3})(?!\d)(?!" + NON_LITER_UNIT + r")", re.I)
 
 # --- X-Bionic regexes ---
-XBIONIC_BRAND_RE = re.compile(r"\bx[\s\-]?bionic\b", re.I)
+XBIONIC_BRAND_RE = re.compile(r"\bx\s*[\-\s]?\s*bionic\b", re.I)
 XBIONIC_EXCLUDE_WOMEN_KIDS_RE = re.compile(
     r"\b(?:damsk\w*|kobiet\w*|woman|women'?s?|lady|ladies|female|"
     r"dámsk\w*|žensk\w*|damen|femme|donne|donna|mujer|vrouw\w*|kvind\w*|női|moter\w*|"
@@ -71,7 +71,7 @@ XBIONIC_EXCLUDE_WOMEN_KIDS_RE = re.compile(
 )
 XBIONIC_EXCLUDE_NON_THERMAL_RE = re.compile(
     r"\b(?:x[\s\-]?socks?|skarpet\w*|socks?|ponožk\w*|strømp\w*|socken|chaussett\w*|zokni\w*|"
-    r"czapk\w*|beanie|opask\w*|headband|kominiark\w*|balaclav\w*|komin\b|neck\s*warmer|mütze|čepic\w*|hue\b|"
+    r"czapk\w*|čiapk\w*|čepic\w*|beanie|opask\w*|headband|kominiark\w*|balaclav\w*|komin\b|neck\s*warmer|mütze|hue\b|"
     r"rękawic\w*|gloves?|handschuh\w*|rukavic\w*|návlek\w*|nogawk\w*|rękawk\w*|"
     r"pás\s+na\s+běh\w*|pas\s+bieg\w*|running\s+belt|"
     r"kolarsk\w*|rowerow\w*|cycling|bib\s*shorts?|bibs?\b|spodenki\s+(?:rower\w*|do\s+biegania)|running\s+shorts|bike\b|mtb\b|cyklist\w*|"
@@ -145,16 +145,22 @@ def matches_osprey(title, desc, price):
 
 
 def _xbionic_size(title, desc, size_raw=""):
-    """Return ('allow', label) | ('reject', 'S/XS') | ('unknown', 'не указан')."""
+    """Return ('allow', label) | ('reject', reason) | ('unknown', 'не указан')."""
+    text = f"{title} {desc}"
+    # Always reject S/M, M/S, XS/S even if Vinted dropdown says "M"
+    if re.search(r"s\s*[/\-]\s*m\b|\bm\s*[/\-]\s*s\b|xs\s*[/\-]\s*s\b", title, re.I):
+        return ("reject", "S/M")
+
     sraw = (size_raw or "").strip()
     if sraw:
-        # Vinted / OLX explicit size field is authoritative when it's a standard clothing size
-        if re.fullmatch(r"(?:xxs|xs|s|xs\s*[/\-]\s*s|s\s*[/\-]\s*m)(?:\s*/\s*\d+)?", sraw, re.I):
+        # Vinted women's sizes look like "XS / 34", "S / 36", "M / 38", "L / 40", "XL / 42", "XXL / 44"
+        if re.search(r"/\s*(?:32|34|36|38|40|42|44)\b", sraw):
+            return ("reject", f"women {sraw}")
+        if re.fullmatch(r"(?:xxs|xs|s|xs\s*[/\-]\s*s|s\s*[/\-]\s*m|m\s*[/\-]\s*s)(?:\s*/\s*\d+)?", sraw, re.I):
             return ("reject", sraw.upper())
         m_std = re.match(r"^(3xl|xxxl|2xl|xxl|l\s*[/\-]\s*xl|m\s*[/\-]\s*l|xl|l|m)(?:\s*/\s*\d+)?$", sraw, re.I)
         if m_std:
             return ("allow", re.sub(r"\s+", "", m_std.group(1).upper()))
-        # EU numeric clothing sizes: <= 46 is S/XS for men
         m_eu = re.fullmatch(r"(\d{2})", sraw)
         if m_eu:
             num = int(m_eu.group(1))
@@ -163,7 +169,6 @@ def _xbionic_size(title, desc, size_raw=""):
             if 48 <= num <= 62:
                 return ("allow", f"EU {num}")
 
-    text = f"{title} {desc}"
     # Check attached or standalone S/M, M/S, XS/S first (e.g. "AccumulatorS/M", "size m/s", "XS")
     if re.search(
         rf"s\s*[/\-]\s*m\b|\bm\s*[/\-]\s*s\b|xs\s*[/\-]\s*s\b|\b(?:xxs|xs)\b|"
@@ -186,9 +191,9 @@ def _xbionic_size(title, desc, size_raw=""):
 
 
 def matches_xbionic(title, desc, price, size_raw=""):
-    text = f"{title} {desc}"
-    if not XBIONIC_BRAND_RE.search(text):
+    if not XBIONIC_BRAND_RE.search(title):
         return None
+    text = f"{title} {desc}"
     if XBIONIC_EXCLUDE_WOMEN_KIDS_RE.search(text):
         return None
     if XBIONIC_EXCLUDE_NON_THERMAL_RE.search(text):
