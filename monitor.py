@@ -353,5 +353,46 @@ def main():
         sys.exit(1)
 
 
+def diagnose():
+    """Print HTTP status/headers for standard OLX.pl and Vinted.pl URLs."""
+    jar = http.cookiejar.CookieJar()
+    op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    urls = [
+        ("Vinted home", "https://www.vinted.pl/", {"Accept": "text/html,application/xhtml+xml"}),
+        ("Vinted catalog HTML", "https://www.vinted.pl/catalog?search_text=osprey+aether&order=newest_first", {"Accept": "text/html,application/xhtml+xml"}),
+        ("Vinted api v2", "https://www.vinted.pl/api/v2/catalog/items?search_text=osprey+aether&per_page=10&order=newest_first", {"Accept": "application/json", "Referer": "https://www.vinted.pl/catalog?search_text=osprey+aether"}),
+        ("OLX home", "https://www.olx.pl/", {"Accept": "text/html,application/xhtml+xml"}),
+        ("OLX search HTML", "https://www.olx.pl/oferty/q-osprey-aether/", {"Accept": "text/html,application/xhtml+xml"}),
+        ("OLX api v1", "https://www.olx.pl/api/v1/offers/?offset=0&limit=10&query=osprey+aether", {"Accept": "application/json", "Referer": "https://www.olx.pl/oferty/q-osprey-aether/"}),
+    ]
+    for label, url, hdrs in urls:
+        h = {"User-Agent": UA, "Accept-Language": "pl-PL,pl;q=0.9,en;q=0.8", **hdrs}
+        req = urllib.request.Request(url, headers=h)
+        try:
+            with op.open(req, timeout=25) as r:
+                raw = r.read()
+                txt = raw.decode("utf-8", "replace")
+                items_cnt = len(re.findall(r"/items/\d+", txt))
+                olx_cnt = len(re.findall(r"/d/oferta/", txt))
+                print(f"[DIAG] {label}: HTTP {r.status} len={len(raw)} url={r.geturl()} cookies={[c.name for c in jar]} /items/={items_cnt} /d/oferta/={olx_cnt}")
+                if "json" in (r.headers.get("Content-Type") or "").lower():
+                    print(f"       json[:250]={txt[:250]!r}")
+                elif items_cnt > 0:
+                    m = re.search(r"/items/\d+[^\s\"'<>]{0,80}", txt)
+                    print(f"       sample_item={m.group(0)!r}")
+                elif olx_cnt > 0:
+                    m = re.search(r"/d/oferta/[^\s\"'<>]{0,80}", txt)
+                    print(f"       sample_olx={m.group(0)!r}")
+        except urllib.error.HTTPError as e:
+            body = e.read(300).decode("utf-8", "replace")
+            srv = e.headers.get("server") or e.headers.get("Server")
+            print(f"[DIAG] {label}: HTTP {e.code} server={srv} body[:200]={body[:200]!r}")
+        except Exception as e:
+            print(f"[DIAG] {label}: ERR {e!r}")
+
+
 if __name__ == "__main__":
-    main()
+    if os.environ.get("DIAGNOSE") == "1":
+        diagnose()
+    else:
+        main()
