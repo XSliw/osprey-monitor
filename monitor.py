@@ -324,25 +324,50 @@ def vinted_any():
         return vinted_firecrawl()
 
 
-def send(text):
+def send(text, retries=3):
     if DRY_RUN:
         print("[DRY_RUN] Telegram message:\n" + text + "\n---")
         return
     if not TOKEN or not CHAT_ID:
         raise RuntimeError("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set")
     data = urllib.parse.urlencode(
-        {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": "false"}
+        {"chat_id": CHAT_ID, "text": text, "disable_web_page_preview": "true"}
     ).encode()
-    try:
-        with urllib.request.urlopen(
-            f"https://api.telegram.org/bot{TOKEN}/sendMessage", data, timeout=30
-        ) as r:
-            resp = json.load(r)
-            if not resp.get("ok"):
-                raise RuntimeError(f"Telegram API error: {resp}")
-    except urllib.error.HTTPError as e:
-        body = e.read(500).decode("utf-8", "replace")
-        raise RuntimeError(f"Telegram HTTP {e.code}: {body}") from e
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            with urllib.request.urlopen(
+                f"https://api.telegram.org/bot{TOKEN}/sendMessage", data, timeout=30
+            ) as r:
+                resp = json.load(r)
+                if not resp.get("ok"):
+                    raise RuntimeError(f"Telegram API error: {resp}")
+                return
+        except urllib.error.HTTPError as e:
+            body = e.read(500).decode("utf-8", "replace")
+            if e.code in (429, 500, 502, 503, 504) and attempt < retries:
+                time.sleep(2 * attempt)
+                last_err = RuntimeError(f"Telegram HTTP {e.code}: {body}")
+                continue
+            raise RuntimeError(f"Telegram HTTP {e.code}: {body}") from e
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(2 * attempt)
+                continue
+            raise
+    if last_err:
+        raise last_err
+
+
+def _format_card(it, m):
+    price = f"{it['price']:.0f} zł" if it["price"] else "цена не указана"
+    return (
+        f"🎒 {it['site']}: {it['title']}\n"
+        f"{price} · {m['liters']} л · размер {m['size']}"
+        f"{' · ' + it['where'] if it['where'] else ''}\n"
+        f"{it['url']}"
+    )
 
 
 def main():
@@ -373,18 +398,30 @@ def main():
         m = matches(it["title"], it["desc"], it["price"])
         if m:
             matched_items.append((it, m))
-        if m and (SEND_EXISTING or not first_run):
-            price = f"{it['price']:.0f} zł" if it["price"] else "цена не указана"
-            send(
-                f"🎒 {it['site']}: {it['title']}\n"
-                f"{price} · {m['liters']} л · размер {m['size']}"
-                f"{' · ' + it['where'] if it['where'] else ''}\n"
-                f"{it['url']}"
-            )
+        if m and not first_run and not SEND_EXISTING:
+            send(_format_card(it, m))
             new += 1
             if not DRY_RUN:
                 time.sleep(1)
         seen.add(it["id"])
+
+    if SEND_EXISTING and not DRY_RUN:
+        if not matched_items:
+            send("📋 Подходящих объявлений Osprey Aether 70+ л сейчас не найдено.")
+        else:
+            header = f"📋 Все подходящие объявления Osprey Aether 70+ л сейчас ({len(matched_items)} шт.):\n"
+            chunk = header
+            for idx, (it, m) in enumerate(matched_items, 1):
+                entry = f"\n{idx}. " + _format_card(it, m) + "\n"
+                if len(chunk) + len(entry) > 3800:
+                    send(chunk.strip())
+                    time.sleep(1)
+                    chunk = entry.lstrip()
+                else:
+                    chunk += entry
+            if chunk.strip():
+                send(chunk.strip())
+            new = len(matched_items)
 
     if DRY_RUN:
         print(f"[DRY_RUN] per_site={per_site}, total={len(items)}, matched={len(matched_items)}, errors={errors}")
