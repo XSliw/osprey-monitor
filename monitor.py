@@ -185,19 +185,12 @@ def parse_vinted_html(page_html):
     rsc = "".join(chunks)
     dec = json.JSONDecoder()
     out, ids = [], set()
-    marker = '"productItem":{'
-    pos = 0
-    while True:
-        idx = rsc.find(marker, pos)
-        if idx == -1:
-            break
-        obj_start = idx + len('"productItem":')
+    for m in re.finditer(r'"productItem"\s*:\s*\{', rsc):
+        obj_start = m.end() - 1
         try:
-            item, end_pos = dec.raw_decode(rsc, obj_start)
+            item, _ = dec.raw_decode(rsc, obj_start)
         except json.JSONDecodeError:
-            pos = obj_start + 1
             continue
-        pos = end_pos
         iid = item.get("id")
         if not iid or iid in ids:
             continue
