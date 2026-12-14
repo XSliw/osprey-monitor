@@ -1,4 +1,4 @@
-"""Osprey Aether 70+ L (L/XL) + X-Bionic термобельё: Vinted.pl + OLX.pl -> Telegram."""
+"""Osprey Aether 70+ L (L/XL) + X-Bionic термобельё: Vinted.pl + OLX.pl + Kufar.by -> Telegram."""
 import html
 import http.cookiejar
 import io
@@ -30,11 +30,44 @@ UA = (
 DRY_RUN = os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
 SEND_EXISTING = os.environ.get("SEND_EXISTING", "").lower() in ("1", "true", "yes")
 ONLY_WATCHER = os.environ.get("ONLY_WATCHER", "").strip().lower()  # "", "osprey", "xbionic"
+ONLY_SITE = os.environ.get("ONLY_SITE", "").strip().lower()        # "", "olx", "vinted", "kufar"
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 FIRECRAWL_KEY = os.environ.get("FIRECRAWL_API_KEY", "").strip()
 FIRECRAWL_EVERY_MIN = 120         # Firecrawl не чаще раза в 2 часа
 FC_STATE = "firecrawl_last.txt"
+DEFAULT_PLN_TO_BYN = 0.73
+_PLN_TO_BYN_CACHE = None
+
+
+def get_pln_to_byn_rate():
+    """Fetch official NBRB PLN->BYN exchange rate once per run (with fallback)."""
+    global _PLN_TO_BYN_CACHE
+    if _PLN_TO_BYN_CACHE is not None:
+        return _PLN_TO_BYN_CACHE
+    try:
+        req = urllib.request.Request(
+            "https://api.nbrb.by/exrates/rates/PLN?parammode=2",
+            headers={"User-Agent": UA, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as r:
+            data = json.load(r)
+        rate = float(data["Cur_OfficialRate"]) / float(data["Cur_Scale"])
+        if 0.2 <= rate <= 3.0:
+            _PLN_TO_BYN_CACHE = rate
+            return rate
+    except Exception as e:
+        print(f"NBRB rate fallback ({e})", file=sys.stderr)
+    _PLN_TO_BYN_CACHE = DEFAULT_PLN_TO_BYN
+    return _PLN_TO_BYN_CACHE
+
+
+def _price_in_pln(price, currency="PLN"):
+    if price is None:
+        return None
+    if (currency or "PLN").upper() == "BYN":
+        return price / get_pln_to_byn_rate()
+    return price
 
 KNOWN_VOLUMES = {45, 55, 60, 65, 70, 75, 85, 100}
 
@@ -63,20 +96,23 @@ XBIONIC_BRAND_RE = re.compile(r"\bx\s*[\-\s]?\s*bionic\b", re.I)
 XBIONIC_EXCLUDE_WOMEN_KIDS_RE = re.compile(
     r"\b(?:damsk\w*|kobiet\w*|woman|women'?s?|lady|ladies|female|"
     r"dámsk\w*|žensk\w*|damen|femme|donne|donna|mujer|vrouw\w*|kvind\w*|női|moter\w*|"
+    r"женск\w*|девоч\w*|детск\w*|реб[её]нк\w*|мальчик\w*|подрост\w*|"
     r"dziewcz\w*|chłopięc\w*|dzieci\w*|dzieck\w*|kids?|junior|youth|boy'?s?|girl'?s?|kinder|børn|vaik\w*|dívč\w*|chlapeck\w*)\b|"
     r"\b(?:6/7|8/9|10/11|12/13|14/15)\b|"
-    r"\b\d{1,2}(?:\s*[/\-]\s*\d{1,2})?\s*(?:lat|let|yrs?|years?)\b|"
-    r"\b(?:104|110|116|122|128|134|140|146|152|158|164)(?:\s*[/\-]\s*(?:110|116|122|128|134|140|146|152|158|164|170))?\s*(?:cm)?\b",
+    r"\b\d{1,2}(?:\s*[/\-]\s*\d{1,2})?\s*(?:lat|let|лет|yrs?|years?)\b|"
+    r"\b(?:104|110|116|122|128|134|140|146|152|158|164)(?:\s*[/\-]\s*(?:110|116|122|128|134|140|146|152|158|164|170))?\s*(?:cm|см)?\b",
     re.I,
 )
 XBIONIC_EXCLUDE_NON_THERMAL_RE = re.compile(
-    r"\b(?:x[\s\-]?socks?|skarpet\w*|socks?|ponožk\w*|strømp\w*|socken|chaussett\w*|zokni\w*|"
+    r"\b(?:x[\s\-]?socks?|skarpet\w*|socks?|ponožk\w*|strømp\w*|socken|chaussett\w*|zokni\w*|носк\w*|гольф\w*|"
     r"czapk\w*|čiapk\w*|čepic\w*|beanie|opask\w*|headband|kominiark\w*|balaclav\w*|komin\b|neck\s*warmer|mütze|hue\b|"
+    r"шапк\w*|повязк\w*|балаклав\w*|бафф\w*|перчатк\w*|варежк\w*|"
     r"rękawic\w*|gloves?|handschuh\w*|rukavic\w*|návlek\w*|nogawk\w*|rękawk\w*|"
     r"pás\s+na\s+běh\w*|pas\s+bieg\w*|running\s+belt|"
-    r"kolarsk\w*|rowerow\w*|cycling|bib\s*shorts?|bibs?\b|spodenki\s+(?:rower\w*|do\s+biegania)|running\s+shorts|bike\b|mtb\b|cyklist\w*|"
+    r"kolarsk\w*|rowerow\w*|cycling|bib\s*shorts?|bibs?\b|spodenki\s+(?:rower\w*|do\s+biegania)|running\s+shorts|bike\b|mtb\b|cyklist\w*|вело\w*|шорты\s+для\s+бега|"
     r"kurtk\w*|jacket|bunda|bundy|kamizelk\w*|vesta?\b|vesty\b|bezrękawnik|płaszcz|buty\b|shoes?|sandal\w*|sneaker\w*|"
-    r"biustonosz|stanik|bra\b|swim\w*|kąpiel\w*|strój\s+kąpiel\w*)\b",
+    r"куртк\w*|жилет\w*|кроссовк\w*|ботинк\w*|обув\w*|"
+    r"biustonosz|stanik|bra\b|swim\w*|kąpiel\w*|strój\s+kąpiel\w*|трусы|бюстгальтер\w*|купальник\w*|плавк\w*)\b",
     re.I,
 )
 # Sizes for X-Bionic: reject S / XS / XXS / S-M / XS-S; allow M, M/L, L, L/XL, XL, XXL, 2XL, 3XL
@@ -122,7 +158,7 @@ def size_of_osprey(text):
     return None
 
 
-def matches_osprey(title, desc, price):
+def matches_osprey(title, desc, price, currency="PLN"):
     text = f"{title} {desc}"
     low = text.lower()
     if "aether" not in low or re.search(r"\bariel\b", low):
@@ -133,7 +169,8 @@ def matches_osprey(title, desc, price):
     sz = size_of_osprey(text)
     if sz == "other" or (sz is None and not OSPREY_ALLOW_UNKNOWN_SIZE):
         return None
-    if OSPREY_MAX_PRICE_PLN and price and price > OSPREY_MAX_PRICE_PLN:
+    price_pln = _price_in_pln(price, currency)
+    if OSPREY_MAX_PRICE_PLN and price_pln and price_pln > OSPREY_MAX_PRICE_PLN:
         return None
     return {
         "icon": "🎒",
@@ -147,12 +184,23 @@ def matches_osprey(title, desc, price):
 def _xbionic_size(title, desc, size_raw=""):
     """Return ('allow', label) | ('reject', reason) | ('unknown', 'не указан')."""
     text = f"{title} {desc}"
-    # Always reject S/M, M/S, XS/S even if Vinted dropdown says "M"
+    # Always reject S/M, M/S, XS/S even if dropdown says "M"
     if re.search(r"s\s*[/\-]\s*m\b|\bm\s*[/\-]\s*s\b|xs\s*[/\-]\s*s\b", title, re.I):
         return ("reject", "S/M")
 
     sraw = (size_raw or "").strip()
     if sraw:
+        # Kufar sizes can be comma-separated like "50 (L), 52 (XL), 52-54 (XXL)" or "46 (S), 48 (M)"
+        if "(" in sraw:
+            letters = [x.upper() for x in re.findall(r"\((3XL|XXXL|2XL|XXL|XL|L|M|S|XS|XXS)\)", sraw, re.I)]
+            if letters:
+                has_small = any(x in ("XXS", "XS", "S") for x in letters)
+                has_big = any(x in ("L", "XL", "XXL", "2XL", "3XL", "XXXL") for x in letters)
+                if has_small and not has_big:
+                    return ("reject", "/".join(letters))
+                allowed = [x for x in letters if x not in ("XXS", "XS", "S")]
+                if allowed:
+                    return ("allow", "/".join(dict.fromkeys(allowed)))
         # Vinted women's sizes look like "XS / 34", "S / 36", "M / 38", "L / 40", "XL / 42", "XXL / 44"
         if re.search(r"/\s*(?:32|34|36|38|40|42|44)\b", sraw):
             return ("reject", f"women {sraw}")
@@ -190,7 +238,7 @@ def _xbionic_size(title, desc, size_raw=""):
     return ("unknown", "не указан")
 
 
-def matches_xbionic(title, desc, price, size_raw=""):
+def matches_xbionic(title, desc, price, size_raw="", currency="PLN"):
     if not XBIONIC_BRAND_RE.search(title):
         return None
     text = f"{title} {desc}"
@@ -198,7 +246,8 @@ def matches_xbionic(title, desc, price, size_raw=""):
         return None
     if XBIONIC_EXCLUDE_NON_THERMAL_RE.search(text):
         return None
-    if XBIONIC_MAX_PRICE_PLN is not None and price is not None and price > XBIONIC_MAX_PRICE_PLN:
+    price_pln = _price_in_pln(price, currency)
+    if XBIONIC_MAX_PRICE_PLN is not None and price_pln is not None and price_pln > XBIONIC_MAX_PRICE_PLN:
         return None
     kind, sz_label = _xbionic_size(title, desc, size_raw)
     if kind == "reject":
@@ -290,6 +339,7 @@ def parse_olx_html(page_html):
             "desc": desc,
             "size_raw": size_raw,
             "price": price,
+            "currency": "PLN",
             "url": url,
             "where": city,
             "photo": _extract_olx_photo(o),
@@ -403,6 +453,7 @@ def parse_vinted_html(page_html):
             "desc": " ".join(p for p in desc_parts if p).strip(),
             "size_raw": size_raw,
             "price": price,
+            "currency": "PLN",
             "url": item_url,
             "where": "",
             "photo": photo,
@@ -494,6 +545,7 @@ def parse_vinted_markdown(md):
             "desc": around[:350],
             "size_raw": "",
             "price": price,
+            "currency": "PLN",
             "url": full_url,
             "where": "",
             "photo": img_m.group(0) if img_m else "",
@@ -509,6 +561,88 @@ def vinted_any(queries):
             raise
         print(f"Vinted напрямую не отвечает ({e}), пробую Firecrawl", file=sys.stderr)
         return vinted_firecrawl(queries)
+
+
+def parse_kufar_ads(ads):
+    out, ids = [], set()
+    for a in ads or []:
+        aid = a.get("ad_id")
+        if not aid or aid in ids:
+            continue
+        ids.add(aid)
+        price = None
+        raw_p = a.get("price_byn")
+        if raw_p is not None:
+            try:
+                val = int(str(raw_p).strip())
+                if val > 0:
+                    price = val / 100.0
+            except (TypeError, ValueError):
+                price = None
+        city = ""
+        size_raw = ""
+        param_bits = []
+        for p in a.get("ad_parameters") or []:
+            key = str(p.get("p") or "")
+            label = str(p.get("pl") or "")
+            vl = p.get("vl")
+            if isinstance(vl, list):
+                val_str = ", ".join(str(x) for x in vl if x)
+            elif vl is not None:
+                val_str = str(vl)
+            else:
+                val_str = ""
+            if not val_str:
+                continue
+            if key == "region" and not city:
+                city = val_str
+            elif key in ("men_clothes_size", "women_clothes_size", "size", "clothes_size"):
+                size_raw = val_str
+            if key in ("category", "men_clothes_type", "women_clothes_type", "men_clothes_size", "women_clothes_size", "condition"):
+                param_bits.append(f"{label}: {val_str}".strip(": "))
+        desc_parts = [
+            " | ".join(param_bits),
+            str(a.get("body_short") or ""),
+            str(a.get("body") or ""),
+        ]
+        photo = ""
+        imgs = a.get("images") or []
+        if imgs and isinstance(imgs[0], dict) and imgs[0].get("path"):
+            photo = f"https://rms.kufar.by/v1/gallery/{imgs[0]['path']}"
+        url = a.get("ad_link") or f"https://www.kufar.by/item/{aid}"
+        out.append({
+            "id": f"kufar:{aid}",
+            "site": "Kufar",
+            "title": str(a.get("subject") or ""),
+            "desc": " ".join(x for x in desc_parts if x).strip(),
+            "size_raw": size_raw,
+            "price": price,
+            "currency": "BYN",
+            "url": url,
+            "where": city,
+            "photo": photo,
+        })
+    return out
+
+
+def kufar(queries):
+    out, seen_ids, seen_q = [], set(), set()
+    for q in queries:
+        qn = q.strip().lower()
+        if qn in seen_q:
+            continue
+        seen_q.add(qn)
+        url = "https://api.kufar.by/search-api/v2/search/rendered-paginated?" + urllib.parse.urlencode(
+            {"query": q, "lang": "ru", "size": 50, "sort": "lst.d"}
+        )
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=25) as r:
+            data = json.load(r)
+        for it in parse_kufar_ads(data.get("ads") or []):
+            if it["id"] not in seen_ids:
+                seen_ids.add(it["id"])
+                out.append(it)
+    return out
 
 
 def _tg_post(method, data, content_type=None, retries=3):
@@ -605,8 +739,19 @@ def send_photo(photo_url, caption, retries=3):
         send(caption, retries=retries)
 
 
+def _format_price(it):
+    price = it.get("price")
+    if not price:
+        return "цена не указана"
+    cur = (it.get("currency") or "PLN").upper()
+    if cur == "BYN":
+        return f"{price:.0f} BYN"
+    byn = round(price * get_pln_to_byn_rate())
+    return f"{price:.0f} zł (~{byn} BYN)"
+
+
 def _format_card(it, m):
-    price = f"{it['price']:.0f} zł" if it["price"] else "цена не указана"
+    price = _format_price(it)
     return (
         f"{m['icon']} [{m['tag']}] {it['site']}: {it['title']}\n"
         f"{price} · {m['meta']}"
@@ -629,15 +774,23 @@ WATCHERS = [
         "name": "osprey",
         "title": "Osprey Aether 70+ л (L/XL)",
         "queries": OSPREY_QUERIES,
-        "matcher": lambda it: matches_osprey(it["title"], it["desc"], it["price"]),
+        "matcher": lambda it: matches_osprey(it["title"], it["desc"], it["price"], it.get("currency", "PLN")),
     },
     {
         "name": "xbionic",
         "title": "X-Bionic термобельё (не S, муж./унисекс, до 400 zł)",
         "queries": XBIONIC_QUERIES,
-        "matcher": lambda it: matches_xbionic(it["title"], it["desc"], it["price"], it.get("size_raw", "")),
+        "matcher": lambda it: matches_xbionic(
+            it["title"], it["desc"], it["price"], it.get("size_raw", ""), it.get("currency", "PLN")
+        ),
     },
 ]
+
+SITES = (
+    ("OLX", olx),
+    ("Vinted", vinted_any),
+    ("Kufar", kufar),
+)
 
 
 def main():
@@ -646,11 +799,11 @@ def main():
             seen = set(json.load(f))
     else:
         seen = set()
-    # Backwards-compatible per-watcher init marker: existing seen.json already initialized osprey
     if seen and "_init:osprey" not in seen and any(x.startswith(("olx:", "vinted:")) for x in seen):
         seen.add("_init:osprey")
 
     active_watchers = [w for w in WATCHERS if not ONLY_WATCHER or w["name"] == ONLY_WATCHER]
+    active_sites = [(name, fn) for name, fn in SITES if not ONLY_SITE or name.lower() == ONLY_SITE]
 
     total_checked = 0
     total_sent = 0
@@ -664,7 +817,7 @@ def main():
         w_first_run = init_key not in seen
         w_items = []
         per_site = {}
-        for site_name, fn in (("OLX", olx), ("Vinted", vinted_any)):
+        for site_name, fn in active_sites:
             try:
                 fetched = fn(w["queries"])
                 per_site[site_name] = len(fetched)
@@ -696,9 +849,9 @@ def main():
         summary_parts.append(f"{w['name']}:{per_site} match={len(w_matched)}")
 
     if DRY_RUN:
-        print(f"[DRY_RUN] {' | '.join(summary_parts)} | errors={errors}")
+        print(f"[DRY_RUN] rate=1 PLN ~ {get_pln_to_byn_rate():.4f} BYN | {' | '.join(summary_parts)} | errors={errors}")
         for wname, it, m in all_matched:
-            pr = f"{it['price']:.0f} zł" if it["price"] else "no price"
+            pr = _format_price(it)
             where = f" | {it['where']}" if it["where"] else ""
             ph = "photo=yes" if it.get("photo") else "photo=no"
             print(f"  MATCH [{wname}/{it['site']}] {it['title']} | {pr} | {m['meta']}{where} | {ph} | {it['url']}")
@@ -718,7 +871,7 @@ def main():
         lines = ["✅ Запущен мониторинг:"]
         for w, ps, mc in newly_inited:
             lines.append(
-                f"• {w['title']} — сейчас OLX: {ps.get('OLX', 0)}, Vinted: {ps.get('Vinted', 0)} (подходят: {mc})"
+                f"• {w['title']} — OLX: {ps.get('OLX', 0)}, Vinted: {ps.get('Vinted', 0)}, Kufar: {ps.get('Kufar', 0)} (подходят: {mc})"
             )
         lines.append("Дальше буду присылать только новые объявления с фото.")
         if errors:

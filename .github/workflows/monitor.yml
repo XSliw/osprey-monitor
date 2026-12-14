@@ -16,6 +16,10 @@ on:
         description: "Запустить только один монитор (пусто = все, osprey, xbionic)"
         type: string
         default: ""
+      only_site:
+        description: "Запустить только одну площадку (пусто = все, olx, vinted, kufar)"
+        type: string
+        default: ""
 permissions:
   contents: write
 concurrency:
@@ -40,6 +44,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
           SEND_EXISTING: ${{ inputs.send_existing || 'false' }}
           ONLY_WATCHER: ${{ inputs.only_watcher || '' }}
+          ONLY_SITE: ${{ inputs.only_site || '' }}
       - name: Save seen listings
         if: always() && inputs.dry_run != true
         run: |
